@@ -1,0 +1,1798 @@
+---
+title: "04 ELISA Analysis"
+subtitle: "ETI × PA14 interaction in CF and WT airway epithelial cells"
+author: "Stanton Lab — Paper 2"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Overview
+
+This script performs all ELISA analysis for Paper 2:
+
+1. **Data ingestion** — reads raw plate reader absorbances at both undiluted
+   and 1:25 dilutions, fits standard curves, applies a fixed decision rule to
+   select an in-range concentration per sample (with extrapolation above the
+   upper limit of quantification), writes per-well long table and tidy data CSV.
+2. **Quality control** — standard curve plots per plate, replicate concordance
+   per sample-dilution, per-sample dilution decision plot, connecting-pair
+   counts.
+3. **Statistical analysis** — paired t-tests (PA vs PC within group, one-sided
+   alternative pre-specified by RNA-seq) and lmer LRT for ETI×PA14 interaction;
+   writes statistics CSV.
+4. **Exploratory figure** — per-donor paired line plots, no statistical
+   annotation (`ELISA_exploratory_paired_plots.pdf`). Supplementary.
+5. **Validation figure** — all three groups (WT | CF DMSO | CF ETI) with
+   two-sided brackets and LOD line for CXCL2
+   (`Figure_5_ELISA_validation.pdf`). Internal report showing the WT
+   suppression pattern.
+6. **Manuscript figure** — CF DMSO | CF ETI | WT order; cross-panel ETI×PA14
+   interaction bracket on MIP-3α page; within-group brackets on every group
+   that reaches p < 0.10 (two-sided paired t-test); p-values read from
+   statistics CSV (`ELISA_ETI_PA14_interaction.pdf`).
+
+**Dependency:** Section 4 (statistics) requires
+`results/de_results/paired_response_elisa_genes.rds` written by the
+`save_paired_response` chunk in `01_rnaseq_differential_expression.Rmd`.
+Run `01` before running this script.
+
+---
+
+# Section 1 — Setup
+
+```{r libraries}
+library(here)
+library(readxl)
+library(lme4)
+library(lmerTest)
+library(ggplot2)
+library(patchwork)
+library(cowplot)
+```
+
+```{r paths}
+# ---- Input paths ------------------------------------------------------------
+METADATA_FILE   <- here("data", "metadata", "elisa_sample_metadata.csv")
+RAW_DATA_DIR    <- here("data", "raw", "elisa", "plate_reader")
+RNASEQ_DIR_FILE <- here("results", "de_results", "paired_response_elisa_genes.rds")
+
+# ---- Output paths -----------------------------------------------------------
+OUT_DATA_CSV      <- here("results", "tables",  "ELISA_tidy_data.csv")
+OUT_STATS_CSV     <- here("results", "tables",  "ELISA_summary_statistics.csv")
+OUT_TABLE_PERWELL <- here("results", "tables",  "ELISA_per_well_long.csv")
+OUT_FIG_EXPLORE   <- here("results", "figures", "ELISA_exploratory_paired_plots.pdf")
+OUT_FIG_VALID     <- here("results", "figures", "Figure_5_ELISA_validation.pdf")
+OUT_FIG_MANSCPT   <- here("results", "figures", "ELISA_ETI_PA14_interaction.pdf")
+OUT_FIG_STDCURVES <- here("results", "figures", "ELISA_QC_standard_curves.pdf")
+OUT_FIG_CONCORD   <- here("results", "figures", "ELISA_QC_replicate_concordance.pdf")
+OUT_FIG_DILDEC    <- here("results", "figures", "ELISA_QC_dilution_decision.pdf")
+OUT_FIG_CROSSDIL  <- here("results", "figures", "ELISA_QC_cross_dilution.pdf")
+
+# Make sure the target directories exist
+dir.create(dirname(OUT_DATA_CSV),    recursive = TRUE, showWarnings = FALSE)
+dir.create(dirname(OUT_FIG_EXPLORE), recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r constants}
+# ---- User settings ----------------------------------------------------------
+EXCLUDE_KK32G <- FALSE   # FALSE = retain for ELISA; RNA-seq exclusion is separate
+
+# KK32G was excluded from RNA-seq (outlier DMSO_PA sample broke paired design).
+# ELISA samples for KK32G are unaffected by that issue — retained by default.
+# Set TRUE only to produce a sensitivity analysis matching the RNA-seq donor set.
+```
+
+---
+
+# Section 2 — Standard curve and plate reader functions
+
+```{r fn_interpolate_std_curve}
+# DEPRECATED. Retained for any external script that imports it.
+# Section 3 uses interpolate_std_curve_asymmetric() instead.
+#
+# Log-linear piecewise interpolation between bracketing standards.
+# Returns NA for absorbances below minimum non-zero standard;
+# extrapolates above the top standard using the slope of the top two standards.
+
+interpolate_std_curve <- function(abs_vals, std_abs, std_conc) {
+  keep     <- std_conc > 0 & std_abs > 0
+  log_abs  <- log(std_abs[keep])
+  log_conc <- log(std_conc[keep])
+  ord      <- order(log_abs)
+  log_abs  <- log_abs[ord]
+  log_conc <- log_conc[ord]
+
+  sapply(abs_vals, function(a) {
+    if (is.na(a) || a <= 0) return(NA_real_)
+    la <- log(a)
+    if (la < min(log_abs)) return(NA_real_)
+    if (la > max(log_abs)) {
+      n     <- length(log_abs)
+      slope <- (log_conc[n] - log_conc[n - 1]) / (log_abs[n] - log_abs[n - 1])
+      return(exp(log_conc[n] + slope * (la - log_abs[n])))
+    }
+    exp(approx(log_abs, log_conc, xout = la)$y)
+  })
+}
+```
+
+```{r fn_interpolate_asymmetric}
+# Asymmetric standard curve interpolation (current pipeline).
+# Strict at the lower end: NA for absorbances below the lowest non-zero
+# standard's OD (signal-vs-noise concerns near blank).
+# Permissive at the upper end: log-linear extrapolation using the slope
+# between the two highest standards. Caller flags extrapolated values via
+# a separate column.
+
+interpolate_std_curve_asymmetric <- function(abs_vals, std_abs, std_conc) {
+  keep     <- std_conc > 0 & !is.na(std_abs) & std_abs > 0
+  log_abs  <- log(std_abs[keep])
+  log_conc <- log(std_conc[keep])
+  ord      <- order(log_abs)
+  log_abs  <- log_abs[ord]
+  log_conc <- log_conc[ord]
+  n        <- length(log_abs)
+
+  sapply(abs_vals, function(a) {
+    if (is.na(a) || a <= 0)   return(NA_real_)
+    la <- log(a)
+    if (la < log_abs[1])      return(NA_real_)   # below LLOQ: strict
+    if (la > log_abs[n]) {                       # above ULOQ: extrapolate
+      slope <- (log_conc[n] - log_conc[n-1]) / (log_abs[n] - log_abs[n-1])
+      return(exp(log_conc[n] + slope * (la - log_abs[n])))
+    }
+    exp(approx(log_abs, log_conc, xout = la)$y)
+  })
+}
+```
+
+```{r fn_read_plate_absorbances}
+# Reads one plate reader .xlsx file.
+# Returns a named list: well identifier (e.g. "A3") -> absorbance value.
+# Overflow values stored as "?????" by the plate reader are coerced to NA.
+#
+# Expected file layout:
+#   Column 1:    row letter (A-H)
+#   Columns 2-13: absorbance in plate columns 1-12
+
+read_plate_absorbances <- function(filepath) {
+  wb_rows <- suppressMessages(read_excel(filepath, col_names = FALSE))
+  plate   <- list()
+  for (i in seq_len(nrow(wb_rows))) {
+    row_letter <- as.character(wb_rows[[1]][i])
+    if (!grepl("^[A-H]$", row_letter)) next
+    for (col_num in 1:12) {
+      val <- suppressWarnings(as.numeric(wb_rows[[col_num + 1]][i]))
+      if (!is.na(val)) {
+        plate[[paste0(row_letter, col_num)]] <- val
+      }
+    }
+  }
+  plate
+}
+```
+
+```{r fn_extend_metadata}
+# The metadata file points only at the 1:25 wells (rows E-F). All nine plates
+# (three cytokines x three groups) have a parallel set of undiluted wells in
+# rows C-D with identical column layouts. This function generates the
+# corresponding undiluted rows in memory so the ingestion loop can process
+# both dilutions for each sample.
+
+extend_metadata_with_undiluted <- function(meta) {
+  meta$dilution <- ifelse(meta$donor == "standard", NA_real_, 25)
+
+  samp_undil <- meta[meta$donor != "standard" &
+                     !is.na(meta$donor) &
+                     meta$plate_row %in% c("E", "F"), ]
+  samp_undil$plate_row <- ifelse(samp_undil$plate_row == "E", "C", "D")
+  samp_undil$dilution  <- 1
+
+  rbind(meta, samp_undil)
+}
+```
+
+---
+
+# Section 3 — Data ingestion with two-dilution rescue
+
+The pipeline reads both dilutions (rows C-D undiluted, rows E-F at 1:25) and
+selects the in-range value per sample by a fixed decision rule applied in
+Section 3.6.
+
+```{r read_metadata}
+meta <- read.csv(METADATA_FILE, stringsAsFactors = FALSE)
+```
+
+```{r read_plates_long}
+# Build per-well long table (one row per cytokine x sample x dilution x rep)
+# and a per-standard table for QC. Concentrations are computed using the
+# asymmetric interpolation function: in-range readings yield numeric values,
+# above-ULOQ readings are extrapolated and flagged, below-LLOQ readings yield
+# NA.
+
+meta_ext  <- extend_metadata_with_undiluted(meta)
+meta_std  <- meta_ext[meta_ext$donor == "standard", ]
+meta_samp <- meta_ext[meta_ext$donor != "standard" & !is.na(meta_ext$donor), ]
+
+plates <- unique(meta_ext[, c("cytokine", "Geno", "Pretreatment", "raw_file")])
+
+per_well <- data.frame()   # one row per (cytokine, sample, dilution, rep)
+std_long <- data.frame()   # one row per (plate, standard, rep) for QC plots
+
+for (p in seq_len(nrow(plates))) {
+  cyt      <- plates$cytokine[p]
+  geno     <- plates$Geno[p]
+  pretreat <- plates$Pretreatment[p]
+  raw_file <- plates$raw_file[p]
+
+  raw_path <- file.path(RAW_DATA_DIR, raw_file)
+  if (!file.exists(raw_path)) {
+    warning(sprintf("Raw file not found: %s\nSkipping %s / %s / %s",
+                    raw_path, cyt, geno, pretreat))
+    next
+  }
+  plate_abs <- read_plate_absorbances(raw_path)
+
+  # ---- Standards: per-rep values for QC, mean for curve fitting -------------
+  std_rows <- meta_std[meta_std$cytokine == cyt &
+                       meta_std$Geno == geno &
+                       meta_std$Pretreatment == pretreat, ]
+  for (i in seq_len(nrow(std_rows))) {
+    a1 <- plate_abs[[paste0(std_rows$plate_row[i], std_rows$col_rep1[i])]]
+    a2 <- plate_abs[[paste0(std_rows$plate_row[i], std_rows$col_rep2[i])]]
+    if (is.null(a1)) a1 <- NA_real_
+    if (is.null(a2)) a2 <- NA_real_
+    std_long <- rbind(std_long, data.frame(
+      plate    = raw_file,
+      cytokine = cyt,
+      group    = paste(geno, pretreat),
+      std_conc = std_rows$std_conc_pg_per_ml[i],
+      rep1_OD  = a1,
+      rep2_OD  = a2,
+      stringsAsFactors = FALSE
+    ))
+  }
+  std_abs_mean <- (std_long$rep1_OD[std_long$plate == raw_file] +
+                   std_long$rep2_OD[std_long$plate == raw_file]) / 2
+  # If one rep is NA (e.g. ?????), use the other rep as the standard's OD
+  one_rep_only <- is.na(std_abs_mean) & (
+                    !is.na(std_long$rep1_OD[std_long$plate == raw_file]) |
+                    !is.na(std_long$rep2_OD[std_long$plate == raw_file]))
+  std_abs_mean[one_rep_only] <- pmax(
+    std_long$rep1_OD[std_long$plate == raw_file][one_rep_only],
+    std_long$rep2_OD[std_long$plate == raw_file][one_rep_only],
+    na.rm = TRUE)
+  std_conc_vec <- std_rows$std_conc_pg_per_ml
+
+  # In-range bounds for this plate (excluding the zero standard and any NAs)
+  measurable <- !is.na(std_abs_mean) & std_conc_vec > 0
+  ULOQ_OD    <- max(std_abs_mean[measurable])
+  LLOQ_OD    <- min(std_abs_mean[measurable])
+
+  # ---- Samples: read every well at both dilutions, both reps ----------------
+  samp_rows <- meta_samp[meta_samp$cytokine     == cyt &
+                         meta_samp$Geno         == geno &
+                         meta_samp$Pretreatment == pretreat, ]
+  for (i in seq_len(nrow(samp_rows))) {
+    sr <- samp_rows[i, ]
+    for (rep_label in c("rep1", "rep2")) {
+      col_used <- if (rep_label == "rep1") sr$col_rep1 else sr$col_rep2
+      well     <- paste0(sr$plate_row, col_used)
+      abs_OD   <- plate_abs[[well]]
+      if (is.null(abs_OD)) abs_OD <- NA_real_
+
+      conc_at_dil <- interpolate_std_curve_asymmetric(abs_OD, std_abs_mean,
+                                                      std_conc_vec)
+
+      per_well <- rbind(per_well, data.frame(
+        cytokine        = cyt,
+        Geno            = geno,
+        Pretreatment    = pretreat,
+        Pathogen        = sr$Pathogen,
+        donor           = sr$donor,
+        dilution        = sr$dilution,
+        rep             = rep_label,
+        plate_well      = well,
+        plate           = raw_file,
+        abs_OD          = abs_OD,
+        conc_at_dil_pg  = conc_at_dil,                  # at the loaded dilution
+        conc_undil_pg   = conc_at_dil * sr$dilution,    # back-corrected
+        in_range        = !is.na(conc_at_dil),
+        extrapolated_above = !is.na(abs_OD) && !is.na(conc_at_dil) &&
+                             abs_OD > ULOQ_OD,
+        above_uloq      = !is.na(abs_OD) && abs_OD > ULOQ_OD,
+        below_lloq      = !is.na(abs_OD) && abs_OD < LLOQ_OD,
+        off_scale       = is.na(abs_OD),
+        ULOQ_OD         = ULOQ_OD,
+        LLOQ_OD         = LLOQ_OD,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+}
+
+write.csv(per_well, OUT_TABLE_PERWELL, row.names = FALSE)
+cat(sprintf("Per-well long table written to %s\n", OUT_TABLE_PERWELL))
+```
+
+---
+
+# Section 3.5 — Quality control of raw plate data
+
+Standard-curve QC and replicate concordance run on `per_well` and `std_long`,
+before the dilution-decision rule collapses each sample to a single
+concentration.
+
+## 3.5.1 Standard curves per plate
+
+```{r fig_std_curves}
+# One panel per plate. Both replicates plotted as separate points; smoothed
+# log-log fit shown as a guide.
+
+std_plot_long <- rbind(
+  data.frame(std_long[, c("plate","cytokine","group","std_conc")],
+             rep = "rep1", abs_OD = std_long$rep1_OD),
+  data.frame(std_long[, c("plate","cytokine","group","std_conc")],
+             rep = "rep2", abs_OD = std_long$rep2_OD)
+)
+std_plot_long <- std_plot_long[std_plot_long$std_conc > 0 &
+                               !is.na(std_plot_long$abs_OD), ]
+std_plot_long$plate_label <- paste(std_plot_long$cytokine,
+                                    std_plot_long$group)
+
+p_stdcurves <- ggplot(std_plot_long, aes(x = std_conc, y = abs_OD)) +
+  geom_point(aes(color = rep), size = 1.8, alpha = 0.85) +
+  geom_smooth(method  = "loess", formula = y ~ x,
+              span    = 1.2, se = FALSE,
+              color   = "grey40", linewidth = 0.5) +
+  scale_x_log10() + scale_y_log10() +
+  facet_wrap(~ plate_label, scales = "free", ncol = 3) +
+  labs(x = "Standard concentration (pg/mL)",
+       y = "Absorbance (OD, log scale)",
+       color = "Replicate",
+       title    = "ELISA standard curves",
+       subtitle = "Both replicates plotted; smoothed log-log fit overlaid") +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "bottom",
+        strip.text      = element_text(size = 9))
+
+cairo_pdf(OUT_FIG_STDCURVES, width = 11, height = 9)
+print(p_stdcurves)
+invisible(dev.off())
+cat(sprintf("Standard-curve QC figure written to %s\n", OUT_FIG_STDCURVES))
+```
+
+## 3.5.2 Replicate concordance (Bland-Altman style)
+
+```{r fig_concordance}
+# CV between rep1 and rep2 OD for each sample at each dilution.
+# CV with n=2 reduces to (|diff|/sqrt(2)) / mean.
+
+rep_metrics <- function(v) {
+  v <- v[!is.na(v)]
+  if (length(v) < 2) return(c(mean = NA, abs_diff = NA, cv = NA))
+  m  <- mean(v)
+  d  <- abs(v[1] - v[2])
+  c(mean = m, abs_diff = d, cv = (d / sqrt(2)) / m * 100)
+}
+
+# Pivot per_well so each (sample, dilution) is one row with the two ODs
+sample_keys <- unique(per_well[, c("cytokine","Geno","Pretreatment",
+                                   "Pathogen","donor","dilution")])
+concord <- data.frame()
+for (i in seq_len(nrow(sample_keys))) {
+  k <- sample_keys[i, ]
+  sub <- per_well[per_well$cytokine     == k$cytokine &
+                  per_well$Geno         == k$Geno &
+                  per_well$Pretreatment == k$Pretreatment &
+                  per_well$Pathogen     == k$Pathogen &
+                  per_well$donor        == k$donor &
+                  per_well$dilution     == k$dilution, ]
+  m <- rep_metrics(sub$abs_OD)
+  concord <- rbind(concord, cbind(k, mean_OD = m["mean"],
+                                      abs_diff = m["abs_diff"],
+                                      cv_pct  = m["cv"]))
+}
+concord$dilution_lbl <- factor(ifelse(concord$dilution == 1, "undiluted", "1:25"),
+                               levels = c("undiluted", "1:25"))
+concord$flagged_high_cv <- !is.na(concord$cv_pct) & concord$cv_pct > 20
+
+# CV reference lines: |diff| = (CV/100) * sqrt(2) * mean
+ref_10 <- function(x) (10 / 100) * sqrt(2) * x
+ref_20 <- function(x) (20 / 100) * sqrt(2) * x
+
+plot_df <- concord[!is.na(concord$mean_OD) & !is.na(concord$abs_diff) &
+                   concord$mean_OD > 0 & concord$abs_diff > 0, ]
+
+p_concord <- ggplot(plot_df, aes(x = mean_OD, y = abs_diff)) +
+  geom_function(fun = ref_10, linetype = "dotted", color = "grey60") +
+  geom_function(fun = ref_20, linetype = "dashed", color = "grey60") +
+  geom_point(aes(color = dilution_lbl, shape = flagged_high_cv),
+             size = 2.4, alpha = 0.85) +
+  scale_x_log10() + scale_y_log10() +
+  facet_wrap(~ cytokine, scales = "free") +
+  scale_shape_manual(values = c("FALSE" = 16, "TRUE" = 17),
+                     labels = c("CV \u2264 20%", "CV > 20%")) +
+  scale_color_manual(values = c("undiluted" = "#1f78b4", "1:25" = "#e31a1c")) +
+  labs(x        = "Mean OD of duplicate (log scale)",
+       y        = "|rep1 \u2212 rep2| (log scale)",
+       color    = "Dilution",
+       shape    = NULL,
+       title    = "Replicate concordance",
+       subtitle = "Dotted line: CV = 10%; dashed line: CV = 20%") +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+cairo_pdf(OUT_FIG_CONCORD, width = 10, height = 5)
+print(p_concord)
+invisible(dev.off())
+cat(sprintf("Replicate-concordance QC figure written to %s\n", OUT_FIG_CONCORD))
+
+cat("\n=== Replicate concordance summary ===\n")
+for (cyt in unique(concord$cytokine)) {
+  cv <- concord$cv_pct[concord$cytokine == cyt & !is.na(concord$cv_pct)]
+  cat(sprintf("  %-6s n=%2d well-pairs | median CV=%4.1f%% | max=%4.1f%% | flagged (>20%%): %d\n",
+              cyt, length(cv),
+              median(cv), max(cv),
+              sum(cv > 20)))
+}
+```
+
+## 3.5.3 Cross-dilution agreement and bias
+
+This section addresses two questions about replicate behavior:
+
+1. **Are between-dilution CVs (1:25 estimate vs undiluted estimate of the same
+   sample) systematically larger than within-dilution CVs (rep1 vs rep2 at
+   the same dilution)?**
+2. **Does dilution introduce systematic bias in concentration estimates,
+   and if so, in which direction?**
+
+Both run on the subset of samples for which each dilution independently
+yielded at least one in-range rep, so a concentration estimate exists from
+each dilution. This is the cleanest place to test cross-dilution agreement
+because neither estimate involves extrapolation outside the calibrated range.
+
+```{r cross_dilution_compute}
+# Build per-sample x per-dilution concentration estimates from in-range reps
+sample_dil_keys <- unique(per_well[, c("cytokine","Geno","Pretreatment",
+                                       "Pathogen","donor","dilution")])
+per_sample_dil <- data.frame()
+for (i in seq_len(nrow(sample_dil_keys))) {
+  k <- sample_dil_keys[i, ]
+  rows <- per_well[per_well$cytokine     == k$cytokine &
+                   per_well$Geno         == k$Geno &
+                   per_well$Pretreatment == k$Pretreatment &
+                   per_well$Pathogen     == k$Pathogen &
+                   per_well$donor        == k$donor &
+                   per_well$dilution     == k$dilution &
+                   per_well$in_range, ]
+  if (nrow(rows) == 0) next
+  per_sample_dil <- rbind(per_sample_dil,
+                          cbind(k, conc_undil_pg = mean(rows$conc_undil_pg)))
+}
+
+# Pivot wide: one row per sample with both dilutions' concentrations
+crossdil <- merge(
+  per_sample_dil[per_sample_dil$dilution ==  1,
+                 c("cytokine","Geno","Pretreatment","Pathogen","donor","conc_undil_pg")],
+  per_sample_dil[per_sample_dil$dilution == 25,
+                 c("cytokine","Geno","Pretreatment","Pathogen","donor","conc_undil_pg")],
+  by = c("cytokine","Geno","Pretreatment","Pathogen","donor"),
+  suffixes = c("_undil","_25")
+)
+crossdil$log2_ratio <- log2(crossdil$conc_undil_pg_undil /
+                            crossdil$conc_undil_pg_25)
+
+# ---- Q2: Systematic bias between dilution estimates -------------------------
+cat("=== Q2: Systematic bias between dilution estimates ===\n")
+cat("Paired t-test on log2(undiluted_estimate / 1:25_estimate).\n")
+cat("Negative = undiluted reads systematically lower than 1:25 (matrix interference pattern).\n\n")
+
+bias_results <- data.frame()
+for (cyt in unique(crossdil$cytokine)) {
+  cd <- crossdil[crossdil$cytokine == cyt, ]
+  if (nrow(cd) < 3) next
+  tt <- t.test(cd$log2_ratio)
+  bias_results <- rbind(bias_results, data.frame(
+    cytokine    = cyt,
+    n_pairs     = nrow(cd),
+    mean_log2   = round(unname(tt$estimate), 3),
+    fold_factor = round(2^unname(tt$estimate), 2),
+    ci_low      = round(tt$conf.int[1], 3),
+    ci_high     = round(tt$conf.int[2], 3),
+    p_value     = signif(tt$p.value, 3),
+    stringsAsFactors = FALSE
+  ))
+  cat(sprintf("  %-6s n=%2d | mean log2 ratio = %+.3f (%.2fx) | 95%% CI [%.2f, %.2f] | p = %.4f\n",
+              cyt, nrow(cd),
+              tt$estimate, 2^tt$estimate,
+              tt$conf.int[1], tt$conf.int[2],
+              tt$p.value))
+}
+
+# ---- Q1: Within-dilution vs between-dilution CV per sample -----------------
+cv_pair <- function(x) {
+  if (length(x) < 2 || any(is.na(x))) return(NA)
+  (abs(x[1] - x[2]) / sqrt(2)) / mean(x) * 100
+}
+
+samp_keys_q1 <- unique(per_well[, c("cytokine","Geno","Pretreatment",
+                                    "Pathogen","donor")])
+cv_stats <- data.frame()
+for (i in seq_len(nrow(samp_keys_q1))) {
+  k <- samp_keys_q1[i, ]
+  sub <- per_well[per_well$cytokine     == k$cytokine &
+                  per_well$Geno         == k$Geno &
+                  per_well$Pretreatment == k$Pretreatment &
+                  per_well$Pathogen     == k$Pathogen &
+                  per_well$donor        == k$donor, ]
+
+  od_25 <- sub$abs_OD[sub$dilution == 25 & !is.na(sub$abs_OD)]
+  od_un <- sub$abs_OD[sub$dilution == 1  & !is.na(sub$abs_OD)]
+  within_25 <- cv_pair(od_25)
+  within_un <- cv_pair(od_un)
+
+  conc_25 <- sub$conc_undil_pg[sub$dilution == 25 & sub$in_range]
+  conc_un <- sub$conc_undil_pg[sub$dilution == 1  & sub$in_range]
+  between_cv <- if (length(conc_25) > 0 && length(conc_un) > 0)
+                  cv_pair(c(mean(conc_25), mean(conc_un)))
+                else NA
+
+  cv_stats <- rbind(cv_stats,
+                    cbind(k,
+                          within_25_CV = within_25,
+                          within_un_CV = within_un,
+                          between_CV   = between_cv))
+}
+
+cat("\n=== Q1: Within-dilution vs between-dilution CV ===\n")
+cat("Per-sample paired comparison of CV types.\n\n")
+
+cv_compare_results <- data.frame()
+for (cyt in unique(cv_stats$cytokine)) {
+  cs <- cv_stats[cv_stats$cytokine == cyt, ]
+
+  # within-1:25 vs between
+  p25 <- cs[!is.na(cs$within_25_CV) & !is.na(cs$between_CV), ]
+  if (nrow(p25) >= 3) {
+    tt25 <- t.test(p25$between_CV, p25$within_25_CV, paired = TRUE)
+    cat(sprintf("  %-6s within-1:25 vs between : n=%2d | median within=%4.1f%%, median between=%4.1f%% | paired diff=%+.1f%% | p=%.4f\n",
+                cyt, nrow(p25),
+                median(p25$within_25_CV),
+                median(p25$between_CV),
+                mean(p25$between_CV - p25$within_25_CV),
+                tt25$p.value))
+    cv_compare_results <- rbind(cv_compare_results, data.frame(
+      cytokine = cyt, comparison = "within-1:25 vs between",
+      n_pairs = nrow(p25),
+      median_within = round(median(p25$within_25_CV), 1),
+      median_between = round(median(p25$between_CV), 1),
+      paired_diff = round(mean(p25$between_CV - p25$within_25_CV), 1),
+      p_value = signif(tt25$p.value, 3),
+      stringsAsFactors = FALSE
+    ))
+  }
+
+  # within-undiluted vs between
+  pun <- cs[!is.na(cs$within_un_CV) & !is.na(cs$between_CV), ]
+  if (nrow(pun) >= 3) {
+    ttun <- t.test(pun$between_CV, pun$within_un_CV, paired = TRUE)
+    cat(sprintf("  %-6s within-undil vs between: n=%2d | median within=%4.1f%%, median between=%4.1f%% | paired diff=%+.1f%% | p=%.4f\n",
+                cyt, nrow(pun),
+                median(pun$within_un_CV),
+                median(pun$between_CV),
+                mean(pun$between_CV - pun$within_un_CV),
+                ttun$p.value))
+    cv_compare_results <- rbind(cv_compare_results, data.frame(
+      cytokine = cyt, comparison = "within-undil vs between",
+      n_pairs = nrow(pun),
+      median_within = round(median(pun$within_un_CV), 1),
+      median_between = round(median(pun$between_CV), 1),
+      paired_diff = round(mean(pun$between_CV - pun$within_un_CV), 1),
+      p_value = signif(ttun$p.value, 3),
+      stringsAsFactors = FALSE
+    ))
+  }
+}
+```
+
+```{r fig_cross_dilution}
+# Two-panel figure summarizing cross-dilution agreement and bias.
+#
+# Panel A: Per-sample concentration at undiluted vs at 1:25 (both back-corrected
+#          to the undiluted scale). Diagonal = perfect agreement. Points below
+#          the diagonal indicate undiluted reads lower than 1:25.
+#
+# Panel B: Distribution of within-dilution and between-dilution CVs as paired
+#          observations per sample, by cytokine.
+
+library(patchwork)
+
+# ---- Panel A: Cross-dilution scatter ----------------------------------------
+cd_plot <- crossdil
+cd_plot$cytokine <- factor(cd_plot$cytokine, levels = c("CCL20", "CXCL2", "IL-8"))
+
+# Compute axis range across cytokines for square plotting
+all_vals <- c(cd_plot$conc_undil_pg_undil, cd_plot$conc_undil_pg_25)
+ax_min   <- min(all_vals[all_vals > 0], na.rm = TRUE) * 0.5
+ax_max   <- max(all_vals, na.rm = TRUE) * 2
+
+# Annotation strip showing the bias direction per panel
+bias_annot <- bias_results
+bias_annot$cytokine <- factor(bias_annot$cytokine, levels = c("CCL20", "CXCL2", "IL-8"))
+bias_annot$label <- with(bias_annot,
+  ifelse(p_value < 0.001,
+         sprintf("undiluted = %.2fx of 1:25\np < 0.001 (n=%d)",      fold_factor, n_pairs),
+  ifelse(p_value < 0.10,
+         sprintf("undiluted = %.2fx of 1:25\np = %.3f (n=%d)",       fold_factor, p_value, n_pairs),
+         sprintf("undiluted = %.2fx of 1:25\np = %.2f, n.s. (n=%d)", fold_factor, p_value, n_pairs))))
+
+p_scatter <- ggplot(cd_plot,
+                    aes(x = conc_undil_pg_25, y = conc_undil_pg_undil)) +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dashed", color = "grey50") +
+  geom_point(size = 2.4, alpha = 0.85, color = "#377eb8") +
+  geom_text(data = bias_annot,
+            aes(x = ax_max * 0.7, y = ax_min * 2, label = label),
+            inherit.aes = FALSE, hjust = 1, vjust = 0,
+            size = 3.0, color = "grey25") +
+  scale_x_log10(limits = c(ax_min, ax_max),
+                labels = function(x) format(x, big.mark = ",", scientific = FALSE)) +
+  scale_y_log10(limits = c(ax_min, ax_max),
+                labels = function(x) format(x, big.mark = ",", scientific = FALSE)) +
+  facet_wrap(~ cytokine, ncol = 3) +
+  coord_fixed() +
+  labs(title    = "A. Concentration estimate: undiluted vs 1:25",
+       subtitle = "Same sample, two dilutions. Dashed line = perfect agreement.",
+       x        = "1:25 estimate (pg/mL, back-corrected to undiluted scale)",
+       y        = "Undiluted estimate (pg/mL)") +
+  theme_classic(base_size = 11) +
+  theme(plot.title       = element_text(face = "bold", size = 12),
+        plot.subtitle    = element_text(size = 10, color = "grey30"),
+        strip.background = element_rect(fill = "grey92", color = NA),
+        strip.text       = element_text(face = "bold"))
+
+# ---- Panel B: CV comparison -------------------------------------------------
+# Reshape: one row per (cytokine, sample, CV type)
+cv_long <- rbind(
+  data.frame(cytokine = cv_stats$cytokine, donor = cv_stats$donor,
+             cv_type = "Within 1:25",  cv = cv_stats$within_25_CV),
+  data.frame(cytokine = cv_stats$cytokine, donor = cv_stats$donor,
+             cv_type = "Within undiluted", cv = cv_stats$within_un_CV),
+  data.frame(cytokine = cv_stats$cytokine, donor = cv_stats$donor,
+             cv_type = "Between dilutions", cv = cv_stats$between_CV)
+)
+cv_long      <- cv_long[!is.na(cv_long$cv), ]
+cv_long$cv_type  <- factor(cv_long$cv_type,
+                       levels = c("Within 1:25", "Within undiluted",
+                                  "Between dilutions"))
+cv_long$cytokine <- factor(cv_long$cytokine, levels = c("CCL20", "CXCL2", "IL-8"))
+
+cv_colors <- c("Within 1:25"       = "#e31a1c",
+               "Within undiluted"  = "#1f78b4",
+               "Between dilutions" = "#33a02c")
+
+p_cv <- ggplot(cv_long, aes(x = cv_type, y = cv, fill = cv_type)) +
+  geom_hline(yintercept = 10, linetype = "dotted", color = "grey60") +
+  geom_hline(yintercept = 20, linetype = "dashed", color = "grey60") +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6, width = 0.6) +
+  geom_jitter(width = 0.18, size = 1.6, alpha = 0.75,
+              shape = 21, color = "grey20") +
+  scale_fill_manual(values = cv_colors, guide = "none") +
+  scale_y_log10(labels = function(x) paste0(x, "%")) +
+  facet_wrap(~ cytokine, ncol = 3) +
+  labs(title    = "B. CV comparison: within-dilution vs between-dilution",
+       subtitle = "Dotted line: CV = 10%; dashed line: CV = 20%",
+       x        = NULL,
+       y        = "CV (log scale)") +
+  theme_classic(base_size = 11) +
+  theme(plot.title       = element_text(face = "bold", size = 12),
+        plot.subtitle    = element_text(size = 10, color = "grey30"),
+        strip.background = element_rect(fill = "grey92", color = NA),
+        strip.text       = element_text(face = "bold"),
+        axis.text.x      = element_text(angle = 25, hjust = 1, size = 9))
+
+fig_crossdil <- p_scatter / p_cv +
+  plot_layout(heights = c(1, 1))
+
+cairo_pdf(OUT_FIG_CROSSDIL, width = 11, height = 8.5)
+print(fig_crossdil)
+invisible(dev.off())
+cat(sprintf("\nCross-dilution QC figure written to %s\n", OUT_FIG_CROSSDIL))
+```
+
+---
+
+# Section 3.6 — Apply dilution decision rule
+
+## 3.6.1 Decision rule
+
+```{r apply_decision_rule}
+# Per-sample decision rule:
+#   1. Look at the 1:25 wells. Identify reps that are quantifiable
+#      (in range or extrapolated above ULOQ).
+#      - Both reps quantifiable -> mean of the two values, multiply by 25.
+#      - One rep quantifiable   -> use it alone, multiply by 25.
+#      - No quantifiable reps   -> proceed to step 2.
+#   2. Look at the undiluted wells. Apply the same rule (no multiplier).
+#   3. If neither dilution has any quantifiable rep -> not quantifiable.
+#
+# Tie-breaking: 1:25 is preferred over undiluted whenever it has at least one
+# quantifiable rep. Undiluted is reserved for samples that fail at 1:25, on
+# the rationale that the diluted reading has less matrix interference.
+
+apply_decision <- function(sub) {
+  decide_at <- function(dil_value) {
+    rows <- sub[sub$dilution == dil_value & sub$in_range, ]
+    if (nrow(rows) == 0) return(NULL)
+    list(
+      conc_pg      = mean(rows$conc_undil_pg),
+      n_reps_used  = nrow(rows),
+      dilution     = dil_value,
+      wells_used   = paste(rows$plate_well, collapse = ","),
+      extrapolated = any(rows$extrapolated_above)
+    )
+  }
+  res <- decide_at(25)
+  if (is.null(res)) res <- decide_at(1)
+
+  if (is.null(res)) {
+    above_any <- any(sub$above_uloq | sub$off_scale, na.rm = TRUE)
+    below_any <- any(sub$below_lloq, na.rm = TRUE)
+    fail <- if (above_any && below_any) "split: above at one dilution, below at the other"
+            else if (above_any)         "off-scale at all measurable wells"
+            else if (below_any)         "below LLOQ at all measurable wells"
+            else                        "no readable wells"
+    return(data.frame(
+      conc_mean_pg     = NA_real_,
+      n_reps_used      = 0L,
+      dilution_used    = NA_real_,
+      wells_used       = NA_character_,
+      extrapolated     = FALSE,
+      not_quantifiable = TRUE,
+      fail_mode        = fail,
+      stringsAsFactors = FALSE
+    ))
+  }
+  data.frame(
+    conc_mean_pg     = res$conc_pg,
+    n_reps_used      = res$n_reps_used,
+    dilution_used    = res$dilution,
+    wells_used       = res$wells_used,
+    extrapolated     = res$extrapolated,
+    not_quantifiable = FALSE,
+    fail_mode        = NA_character_,
+    stringsAsFactors = FALSE
+  )
+}
+
+samp_keys <- unique(per_well[, c("cytokine","Geno","Pretreatment","Pathogen","donor")])
+all_data  <- data.frame()
+for (i in seq_len(nrow(samp_keys))) {
+  k   <- samp_keys[i, ]
+  sub <- per_well[per_well$cytokine     == k$cytokine &
+                  per_well$Geno         == k$Geno &
+                  per_well$Pretreatment == k$Pretreatment &
+                  per_well$Pathogen     == k$Pathogen &
+                  per_well$donor        == k$donor, ]
+  all_data <- rbind(all_data, cbind(k, apply_decision(sub)))
+}
+
+# Legacy column names for downstream compatibility
+all_data$above_std_range <- all_data$extrapolated
+all_data$below_detection <- all_data$not_quantifiable
+
+# Console summaries
+cat("\n=== Dilution decision summary by cytokine ===\n")
+for (cyt in unique(all_data$cytokine)) {
+  d   <- all_data[all_data$cytokine == cyt, ]
+  n25 <- sum(d$dilution_used == 25, na.rm = TRUE)
+  n1  <- sum(d$dilution_used == 1,  na.rm = TRUE)
+  nNA <- sum(d$not_quantifiable)
+  nEx <- sum(d$extrapolated, na.rm = TRUE)
+  cat(sprintf("  %-6s : 1:25 used = %2d  |  undiluted used = %2d  |  not quantifiable = %2d  |  extrapolated above ULOQ = %2d\n",
+              cyt, n25, n1, nNA, nEx))
+}
+
+cat("\n=== Samples not quantifiable (no in-range rep at either dilution) ===\n")
+nq <- all_data[all_data$not_quantifiable,
+               c("cytokine","Geno","Pretreatment","Pathogen","donor","fail_mode")]
+if (nrow(nq) == 0) {
+  cat("  None.\n")
+} else {
+  print(nq, row.names = FALSE)
+}
+
+cat("\n=== Well-level breakdown by cytokine and dilution ===\n")
+cat("(2 reps x 30 samples = 60 wells per cytokine per dilution.)\n\n")
+for (cyt in unique(per_well$cytokine)) {
+  for (dil in c(1, 25)) {
+    sub <- per_well[per_well$cytokine == cyt & per_well$dilution == dil, ]
+    n_total      <- nrow(sub)
+    n_offscale   <- sum(sub$off_scale)
+    n_above_uloq <- sum(sub$above_uloq, na.rm = TRUE)
+    n_below_lloq <- sum(sub$below_lloq, na.rm = TRUE)
+    n_in_range   <- sum(sub$in_range)
+    dil_lbl      <- if (dil == 1) "undiluted" else "1:25"
+    cat(sprintf("  %-6s %-9s : in-range %2d/%d | above-ULOQ %2d | below-LLOQ %2d | off-scale %2d\n",
+                cyt, dil_lbl, n_in_range, n_total,
+                n_above_uloq, n_below_lloq, n_offscale))
+  }
+}
+```
+
+## 3.6.2 Per-sample dilution decision plot
+
+```{r fig_dilution_decision}
+# For each cytokine: one panel per group. X-axis = sample (donor x condition);
+# y-axis = OD on log scale. Each sample shows up to four points:
+#   undiluted rep1, undiluted rep2, 1:25 rep1, 1:25 rep2.
+# Off-scale (?????) wells do not appear (no OD to plot).
+# Horizontal dashed lines mark the LLOQ and ULOQ for that plate.
+# Electric-green border = value entered the final concentration.
+
+mark_used <- function(pw_row, ad_row) {
+  if (is.na(ad_row$dilution_used) || ad_row$not_quantifiable) return(FALSE)
+  if (pw_row$dilution != ad_row$dilution_used) return(FALSE)
+  if (!pw_row$in_range) return(FALSE)
+  grepl(pw_row$plate_well, ad_row$wells_used, fixed = TRUE)
+}
+
+per_well$used <- FALSE
+for (i in seq_len(nrow(per_well))) {
+  pwr <- per_well[i, ]
+  adr <- all_data[all_data$cytokine     == pwr$cytokine &
+                  all_data$Geno         == pwr$Geno &
+                  all_data$Pretreatment == pwr$Pretreatment &
+                  all_data$Pathogen     == pwr$Pathogen &
+                  all_data$donor        == pwr$donor, ]
+  per_well$used[i] <- mark_used(pwr, adr)
+}
+
+plot_dec <- per_well[!is.na(per_well$abs_OD), ]
+plot_dec$dilution_lbl <- factor(ifelse(plot_dec$dilution == 1, "undiluted", "1:25"),
+                                levels = c("undiluted", "1:25"))
+plot_dec$status <- ifelse(plot_dec$in_range, "in range",
+                   ifelse(plot_dec$above_uloq, "above ULOQ", "below LLOQ"))
+plot_dec$status <- factor(plot_dec$status,
+                          levels = c("in range", "above ULOQ", "below LLOQ"))
+plot_dec$sample_id <- paste(plot_dec$donor, plot_dec$Pathogen, sep = "/")
+plot_dec$Group <- factor(
+  paste(plot_dec$Geno, plot_dec$Pretreatment),
+  levels = c("WT none", "CF DMSO", "CF ETI"),
+  labels = c("WT", "CF DMSO", "CF ETI"))
+
+ref_lines <- unique(plot_dec[, c("cytokine","Group","LLOQ_OD","ULOQ_OD")])
+
+p_dec <- ggplot(plot_dec, aes(x = sample_id, y = abs_OD)) +
+  geom_hline(data = ref_lines, aes(yintercept = LLOQ_OD),
+             linetype = "dashed", color = "grey60", linewidth = 0.4) +
+  geom_hline(data = ref_lines, aes(yintercept = ULOQ_OD),
+             linetype = "dashed", color = "grey60", linewidth = 0.4) +
+  geom_point(aes(fill = dilution_lbl, shape = status),
+             color = "grey60", size = 2.6, stroke = 0.4,
+             position = position_jitterdodge(jitter.width = 0.30,
+                                              dodge.width  = 0.7,
+                                              seed = 42)) +
+  geom_point(data = subset(plot_dec, used),
+             aes(fill = dilution_lbl, shape = status),
+             color = "#39FF14", size = 2.8, stroke = 1.5,
+             position = position_jitterdodge(jitter.width = 0.30,
+                                              dodge.width  = 0.7,
+                                              seed = 42)) +
+  scale_y_log10() +
+  scale_shape_manual(values = c("in range"   = 21,
+                                "above ULOQ" = 24,
+                                "below LLOQ" = 25)) +
+  scale_fill_manual(values = c("undiluted" = "#1f78b4",
+                               "1:25"      = "#e31a1c")) +
+  facet_grid(cytokine ~ Group, scales = "free") +
+  labs(x = NULL, y = "Absorbance (OD, log scale)",
+       fill  = "Dilution",
+       shape = "Standard-curve status",
+       title    = "Per-sample dilution decision",
+       subtitle = paste("Dashed lines: LLOQ and ULOQ for the plate.",
+                        "Electric-green border = value used in final concentration.")) +
+  guides(
+    fill  = guide_legend(override.aes = list(shape = 21, color = "grey60",
+                                              size = 4,  stroke = 0.4)),
+    shape = guide_legend(override.aes = list(fill = "grey80", color = "grey60",
+                                              size = 4))
+  ) +
+  theme_classic(base_size = 10) +
+  theme(axis.text.x     = element_text(angle = 45, hjust = 1, size = 7),
+        legend.position = "bottom",
+        legend.box      = "vertical",
+        strip.text      = element_text(size = 9))
+
+cairo_pdf(OUT_FIG_DILDEC, width = 12, height = 9)
+print(p_dec)
+invisible(dev.off())
+cat(sprintf("Dilution-decision QC figure written to %s\n", OUT_FIG_DILDEC))
+```
+
+## 3.6.3 KK32G inspection and exclusion flag
+
+```{r kk32g_handling}
+# Print KK32G values for inspection before applying exclusion flag.
+# KK32G was excluded from RNA-seq (DMSO_PA outlier broke paired design);
+# ELISA samples are unaffected. EXCLUDE_KK32G is FALSE by default.
+
+kk32g_summary <- all_data[all_data$donor == "KK32G",
+                           c("cytokine", "Geno", "Pretreatment",
+                             "Pathogen", "conc_mean_pg", "above_std_range")]
+cat("=== KK32G ELISA values ===\n")
+print(kk32g_summary)
+
+if (EXCLUDE_KK32G) {
+  cat("\nEXCLUDE_KK32G = TRUE: removing KK32G\n\n")
+  all_data <- all_data[all_data$donor != "KK32G", ]
+} else {
+  cat("\nEXCLUDE_KK32G = FALSE: KK32G retained\n\n")
+}
+```
+
+## 3.6.4 Extrapolated samples report
+
+```{r above_range_report}
+above_range_rows <- all_data[all_data$above_std_range == TRUE, ]
+if (nrow(above_range_rows) > 0) {
+  cat("=== Samples extrapolated above standard curve range ===\n")
+  print(above_range_rows[, c("cytokine", "Geno", "Pretreatment",
+                              "Pathogen", "donor", "conc_mean_pg")])
+  cat("These values are included in analysis; extrapolation noted in Methods.\n\n")
+}
+```
+
+## 3.6.5 Factor levels
+
+```{r factor_levels}
+# Factor levels consistent with RNA-seq naming conventions in
+# 01_rnaseq_differential_expression.Rmd
+
+all_data$Pathogen     <- factor(all_data$Pathogen,     levels = c("PC", "PA"))
+all_data$Pretreatment <- factor(all_data$Pretreatment, levels = c("none", "DMSO", "ETI"))
+all_data$Geno         <- factor(all_data$Geno,         levels = c("WT", "CF"))
+all_data$Group        <- factor(
+  interaction(all_data$Geno, all_data$Pretreatment, drop = TRUE),
+  levels = c("WT.none", "CF.DMSO", "CF.ETI"),
+  labels = c("WT",      "CF DMSO", "CF ETI")
+)
+```
+
+## 3.6.6 Connecting-pair counts
+
+```{r connecting_pair_counts}
+# For each cytokine x group, count how many donors have BOTH the unstimulated
+# (PC) and PA14 (PA) condition quantifiable. This is the figure-relevant
+# count: only donors with both observations contribute a connecting line.
+
+group_combos <- list(
+  list(geno = "WT", pre = "none"),
+  list(geno = "CF", pre = "DMSO"),
+  list(geno = "CF", pre = "ETI")
+)
+
+cat("\n=== Connecting-pair counts: donors with both PC and PA quantifiable ===\n")
+cat(sprintf("%-7s %-10s %5s / %-5s   missing donor (failure mode)\n",
+            "Cyt", "Group", "pairs", "donors"))
+cat(strrep("-", 70), "\n", sep = "")
+
+for (cyt in unique(all_data$cytokine)) {
+  for (gc in group_combos) {
+    sub <- all_data[all_data$cytokine     == cyt &
+                    all_data$Geno         == gc$geno &
+                    all_data$Pretreatment == gc$pre, ]
+    if (nrow(sub) == 0) next
+    donors <- unique(sub$donor)
+    n_pairs <- 0
+    missing <- character(0)
+    for (d in donors) {
+      d_sub <- sub[sub$donor == d, ]
+      pc <- d_sub[d_sub$Pathogen == "PC", ]
+      pa <- d_sub[d_sub$Pathogen == "PA", ]
+      pc_ok <- nrow(pc) > 0 && !pc$not_quantifiable[1]
+      pa_ok <- nrow(pa) > 0 && !pa$not_quantifiable[1]
+      if (pc_ok && pa_ok) {
+        n_pairs <- n_pairs + 1
+      } else {
+        fail <- if (!pc_ok && !pa_ok)
+                  paste0(d, " (both)")
+                else if (!pc_ok)
+                  paste0(d, " (PC: ", pc$fail_mode[1], ")")
+                else
+                  paste0(d, " (PA: ", pa$fail_mode[1], ")")
+        missing <- c(missing, fail)
+      }
+    }
+    group_lbl <- paste(gc$geno, gc$pre)
+    cat(sprintf("%-7s %-10s %5d / %-5d   %s\n",
+                cyt, group_lbl, n_pairs, length(donors),
+                if (length(missing) == 0) "" else paste(missing, collapse = "; ")))
+  }
+}
+```
+
+## 3.6.7 Write tidy data
+
+```{r write_tidy_data}
+write.csv(all_data, OUT_DATA_CSV, row.names = FALSE)
+cat(sprintf("Tidy data written to %s\n", OUT_DATA_CSV))
+```
+
+---
+
+# Section 4 — Statistical analysis
+
+Paired t-tests (PA vs PC within group) use one-sided alternative hypotheses
+pre-specified by RNA-seq paired log2FC values. The lmer LRT for the ETI×PA14
+interaction is kept two-sided per convention.
+
+```{r load_rnaseq_directions}
+# Directional predictions are derived from RNA-seq paired log2FC estimates
+# saved by the save_paired_response chunk in 01_rnaseq_differential_expression.Rmd.
+#
+# Direction rule (applied uniformly):
+#   logFC >  0.1  --> alternative = "greater"
+#   logFC < -0.1  --> alternative = "less"
+#   |logFC| <= 0.1 --> alternative = "two.sided"
+
+if (!file.exists(RNASEQ_DIR_FILE)) {
+  stop(paste(
+    "RNA-seq direction file not found:", RNASEQ_DIR_FILE,
+    "\nRun 01_rnaseq_differential_expression.Rmd through the",
+    "'save_paired_response' chunk before running this script."
+  ))
+}
+
+paired_response      <- readRDS(RNASEQ_DIR_FILE)
+rownames(paired_response) <- paired_response$Gene
+
+lfc_to_alt <- function(lfc, threshold = 0.1) {
+  if (is.na(lfc))       return(NA)
+  if (lfc >  threshold) return("greater")
+  if (lfc < -threshold) return("less")
+  return("two.sided")
+}
+
+group_map <- c("WT" = "WT", "CF_DMSO" = "CF DMSO", "CF_ETI" = "CF ETI")
+
+PRED_ALT <- lapply(c("IL-8", "CXCL2", "CCL20"), function(cyt) {
+  gene <- if (cyt == "IL-8") "CXCL8" else cyt
+  row  <- paired_response[gene, ]
+  alts <- lapply(names(group_map), function(col) lfc_to_alt(row[[col]]))
+  names(alts) <- group_map
+  alts
+})
+names(PRED_ALT) <- c("IL-8", "CXCL2", "CCL20")
+
+# (The previous data-quality override forcing CXCL2 / CF DMSO to NA has been
+# removed. With the asymmetric two-dilution rescue rule, that group now has
+# 4 quantifiable pairs, and the comparison is testable.)
+
+cat("=== RNA-seq directional predictions for one-sided ELISA tests ===\n")
+for (cyt in names(PRED_ALT)) {
+  cat(sprintf("  %-6s  WT: %-10s  CF DMSO: %-10s  CF ETI: %s\n",
+              cyt,
+              PRED_ALT[[cyt]][["WT"]],
+              ifelse(is.na(PRED_ALT[[cyt]][["CF DMSO"]]), "NA",
+                     PRED_ALT[[cyt]][["CF DMSO"]]),
+              PRED_ALT[[cyt]][["CF ETI"]]))
+}
+```
+
+```{r run_stats_fn}
+run_stats <- function(df, cyt) {
+  d       <- df[df$cytokine == cyt, ]
+  results <- list()
+
+  # ---- Paired t-tests: PA vs PC within each group ---------------------------
+  for (grp in c("WT", "CF DMSO", "CF ETI")) {
+    sub  <- d[d$Group == grp, ]
+    ctrl <- sub[sub$Pathogen == "PC", ]
+    pa   <- sub[sub$Pathogen == "PA", ]
+
+    common <- intersect(ctrl$donor, pa$donor)
+    ctrl   <- ctrl[ctrl$donor %in% common, ]
+    ctrl   <- ctrl[order(ctrl$donor), ]
+    pa     <- pa[pa$donor %in% common, ]
+    pa     <- pa[order(pa$donor), ]
+
+    complete_pairs <- !is.na(ctrl$conc_mean_pg) & !is.na(pa$conc_mean_pg)
+    n_below        <- sum(!complete_pairs)
+    ctrl_ok        <- ctrl[complete_pairs, ]
+    pa_ok          <- pa[complete_pairs, ]
+    n_complete     <- nrow(ctrl_ok)
+
+    pred_alt <- PRED_ALT[[cyt]][[grp]]
+
+    if (is.na(pred_alt) || n_complete < 3) {
+      results[[length(results) + 1]] <- data.frame(
+        cytokine    = cyt,
+        comparison  = paste0("PA vs PC | ", grp),
+        n_complete  = n_complete,
+        n_below_LOD = n_below,
+        mean_PC_pg  = NA, mean_PA_pg = NA, log2FC = NA,
+        t_stat      = NA, p_one_sided = NA, p_two_sided = NA,
+        alternative = ifelse(is.na(pred_alt), NA, pred_alt),
+        note = if (is.na(pred_alt))
+                 "Not testable: no RNA-seq direction"
+               else paste0("Insufficient complete pairs (n=", n_complete, ")"),
+        stringsAsFactors = FALSE
+      )
+      next
+    }
+
+    tt_one <- t.test(log2(pa_ok$conc_mean_pg), log2(ctrl_ok$conc_mean_pg),
+                     paired = TRUE, alternative = pred_alt)
+    tt_two <- t.test(log2(pa_ok$conc_mean_pg), log2(ctrl_ok$conc_mean_pg),
+                     paired = TRUE, alternative = "two.sided")
+
+    results[[length(results) + 1]] <- data.frame(
+      cytokine    = cyt,
+      comparison  = paste0("PA vs PC | ", grp),
+      n_complete  = n_complete,
+      n_below_LOD = n_below,
+      mean_PC_pg  = round(mean(ctrl_ok$conc_mean_pg), 0),
+      mean_PA_pg  = round(mean(pa_ok$conc_mean_pg),   0),
+      log2FC      = round(mean(log2(pa_ok$conc_mean_pg) -
+                               log2(ctrl_ok$conc_mean_pg)), 3),
+      t_stat      = round(tt_two$statistic, 3),
+      p_one_sided = round(tt_one$p.value, 4),
+      p_two_sided = round(tt_two$p.value, 4),
+      alternative = pred_alt,
+      note = if (n_below > 0)
+               paste0(n_below, " pair(s) excluded: not quantifiable") else "",
+      stringsAsFactors = FALSE
+    )
+  }
+
+  # ---- ETI x PA14 interaction within CF (lmer LRT, two-sided) --------------
+  cf      <- d[d$Geno == "CF" & !is.na(d$conc_mean_pg), ]
+  n_cf_na <- sum(d$Geno == "CF" & is.na(d$conc_mean_pg))
+  cf$Pathogen     <- factor(cf$Pathogen,     levels = c("PC", "PA"))
+  cf$Pretreatment <- factor(cf$Pretreatment, levels = c("DMSO", "ETI"))
+
+  if (nrow(cf) >= 6) {
+    tryCatch({
+      m_full   <- lmer(log2(conc_mean_pg) ~ Pathogen * Pretreatment + (1 | donor),
+                       data = cf, REML = FALSE)
+      m_no_int <- lmer(log2(conc_mean_pg) ~ Pathogen + Pretreatment + (1 | donor),
+                       data = cf, REML = FALSE)
+      lrt      <- anova(m_no_int, m_full)
+      coef_int <- fixef(m_full)["PathogenPA:PretreatmentETI"]
+
+      results[[length(results) + 1]] <- data.frame(
+        cytokine    = cyt,
+        comparison  = "ETI x PA14 interaction (lmer LRT, CF only)",
+        n_complete  = length(unique(cf$donor)),
+        n_below_LOD = n_cf_na,
+        mean_PC_pg  = NA, mean_PA_pg = NA,
+        log2FC      = round(coef_int, 3),
+        t_stat      = NA, p_one_sided = NA,
+        p_two_sided = signif(lrt$"Pr(>Chisq)"[2], 3),
+        alternative = "two-sided (LRT)",
+        note = if (n_cf_na > 0)
+                 paste0(n_cf_na, " observations not quantifiable; excluded")
+               else "",
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) {
+      warning(sprintf("lmer failed for %s: %s", cyt, e$message))
+    })
+  }
+
+  do.call(rbind, results)
+}
+```
+
+```{r run_all_stats}
+stats_all <- do.call(rbind,
+                     lapply(c("IL-8", "CXCL2", "CCL20"), run_stats, df = all_data))
+
+cat("\n=== Statistical Results ===\n")
+print(stats_all, row.names = FALSE)
+```
+
+```{r write_stats}
+write.csv(stats_all, OUT_STATS_CSV, row.names = FALSE)
+cat(sprintf("\nStatistics written to %s\n", OUT_STATS_CSV))
+```
+
+## Section 4.1 — Sensitivity analysis: within-dilution-only paired comparisons
+
+The cross-dilution QC (Section 3.5.3) showed that undiluted and 1:25 readings
+of the same sample do not always agree, with undiluted reads systematically
+lower than 1:25 in CCL20 and IL-8. This raises the concern that paired
+comparisons (PC vs PA within a donor) could be biased if the PC and PA
+observations come from different dilutions.
+
+This sensitivity analysis identifies any donor whose PC and PA observations
+were quantified at different dilutions, removes those donors, and re-runs the
+within-group t-tests and the LRT to confirm that no manuscript conclusion
+depends on cross-dilution comparisons.
+
+```{r sensitivity_within_dilution}
+# Identify donors with mixed-dilution PC/PA pairs
+mixed_dil_donors <- list()
+for (cyt_check in unique(all_data$cytokine)) {
+  for (grp in c("WT", "CF DMSO", "CF ETI")) {
+    sub <- all_data[all_data$cytokine == cyt_check & all_data$Group == grp, ]
+    for (d in unique(sub$donor)) {
+      pc <- sub[sub$donor == d & sub$Pathogen == "PC", "dilution_used"]
+      pa <- sub[sub$donor == d & sub$Pathogen == "PA", "dilution_used"]
+      if (length(pc) == 1 && length(pa) == 1 &&
+          !is.na(pc) && !is.na(pa) && pc != pa) {
+        mixed_dil_donors[[paste(cyt_check, grp, d, sep = "_")]] <-
+          data.frame(cytokine = cyt_check, Group = grp, donor = d,
+                     pc_dil = pc, pa_dil = pa)
+      }
+    }
+  }
+}
+
+cat("=== Donors with mixed-dilution PC vs PA pairs ===\n")
+if (length(mixed_dil_donors) == 0) {
+  cat("  None identified.\n")
+} else {
+  print(do.call(rbind, mixed_dil_donors), row.names = FALSE)
+}
+
+# Remove mixed-dilution donors and re-run stats
+all_data_strict <- all_data
+for (key in names(mixed_dil_donors)) {
+  m <- mixed_dil_donors[[key]]
+  all_data_strict$conc_mean_pg[
+    all_data_strict$cytokine == m$cytokine &
+    all_data_strict$Group    == m$Group &
+    all_data_strict$donor    == m$donor] <- NA
+}
+
+stats_strict <- do.call(rbind,
+                        lapply(c("IL-8","CXCL2","CCL20"),
+                               run_stats, df = all_data_strict))
+cat("\n=== Stats with mixed-dilution donors removed ===\n")
+print(stats_strict, row.names = FALSE)
+
+# Optional: write sensitivity stats to disk for supplementary table
+OUT_STATS_STRICT_CSV <- here("results", "tables",
+                             "ELISA_summary_statistics_within_dilution_only.csv")
+write.csv(stats_strict, OUT_STATS_STRICT_CSV, row.names = FALSE)
+cat(sprintf("\nSensitivity-analysis stats written to %s\n", OUT_STATS_STRICT_CSV))
+```
+
+---
+
+# Section 5 — Exploratory paired plots
+
+Per-donor paired line plots with per-donor color coding. Above-range values
+marked with triangle symbols. No statistical brackets. Three facets per page
+(WT | CF DMSO | CF ETI). Supplementary — not a manuscript figure.
+
+```{r donor_palette}
+donor_palette <- c(
+  DD25J = "#1b7837", DD43J = "#762a83", DD55J = "#e08214",
+  DD42I = "#2166ac", DD7E  = "#d6604d",
+  KK22F = "#1b7837", KK27H = "#762a83", KK29H = "#e08214",
+  KK18G = "#2166ac"
+)
+```
+
+```{r fn_make_paired_plot}
+make_paired_plot <- function(df, cyt) {
+  d      <- df[df$cytokine == cyt, ]
+  donors <- sort(unique(d$donor))
+  cols   <- donor_palette[donors]
+  names(cols) <- donors
+
+  ggplot(d, aes(x = Pathogen, y = conc_mean_pg,
+                group = donor, color = donor)) +
+    geom_line(linewidth = 0.9, alpha = 0.85) +
+    geom_point(size = 3.2, aes(shape = above_std_range)) +
+    scale_shape_manual(values = c("FALSE" = 16, "TRUE" = 17),
+                       labels = c("Within range", "Above std curve"),
+                       name   = NULL) +
+    facet_wrap(~ Group, nrow = 1) +
+    scale_color_manual(values = cols, name = "Donor") +
+    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    labs(title = paste0(cyt, "  (pg/mL)"), x = NULL, y = "Concentration (pg/mL)") +
+    theme_classic(base_size = 14) +
+    theme(
+      strip.background = element_rect(fill = "grey92", color = NA),
+      strip.text       = element_text(face = "bold", size = 13),
+      panel.spacing    = unit(1.2, "lines"),
+      axis.text        = element_text(size = 12),
+      plot.title       = element_text(face = "bold", size = 14),
+      legend.position  = "right"
+    )
+}
+```
+
+```{r exploratory_paired_plots}
+cairo_pdf(OUT_FIG_EXPLORE, width = 11, height = 5)
+for (cyt in c("CCL20", "CXCL2", "IL-8")) {
+  print(make_paired_plot(all_data, cyt))
+}
+invisible(dev.off())
+cat(sprintf("Exploratory paired plots written to %s\n", OUT_FIG_EXPLORE))
+```
+
+---
+
+# Section 6 — Validation figure
+
+All three groups (WT | CF DMSO | CF ETI) in a faceted layout with two-sided
+statistical brackets and LOD reference line for CXCL2. This figure shows the
+WT suppression pattern. Internal report — not the primary manuscript figure.
+
+```{r validation_constants}
+# Detection limit for CXCL2 CF DMSO: minimum non-zero standard × dilution
+CXCL2_LOD <- 390   # pg/mL
+
+# Log-space headroom above highest plotted element for bracket clearance.
+# 10^0.15 ≈ 1.41x; adjust to move all brackets up or down together.
+LOG_HEADROOM <- 0.15
+
+# Protein display names (not gene symbols) for figure labels
+CYT_LABELS <- c(
+  "CCL20" = "MIP-3\u03b1",
+  "CXCL2" = "GRO\u03b2",
+  "IL-8"  = "IL-8"
+)
+
+# Group colors for validation figure
+group_col <- c("WT" = "#2166ac", "CF DMSO" = "#d6604d", "CF ETI" = "#4dac26")
+```
+
+```{r fn_p_to_label}
+# Returns exact p-value label for p < 0.10; NULL otherwise (no bracket drawn).
+# Consistent with AJP Lung exact p-value reporting style.
+p_to_label <- function(p) {
+  if (is.na(p) || is.null(p) || p >= 0.10) return(NULL)
+  if (p < 0.001) return("p < 0.001")
+  paste0("p = ", formatC(p, format = "f", digits = 3))
+}
+```
+
+```{r fn_make_bracket_df}
+# Builds bracket annotation data frame for one cytokine.
+# One row per (Group) where two-sided p < 0.10 and n_complete >= 3.
+
+make_bracket_df <- function(cyt, d, stats) {
+  groups   <- c("WT", "CF DMSO", "CF ETI")
+  patterns <- c("PA vs PC | WT", "PA vs PC | CF DMSO", "PA vs PC | CF ETI")
+
+  rows <- lapply(seq_along(groups), function(i) {
+    grp <- groups[i]
+    pat <- patterns[i]
+    st  <- stats[stats$cytokine == cyt & stats$comparison == pat, ]
+
+    sub <- d[d$cytokine == cyt & d$Group == grp & !is.na(d$conc_mean_pg), ]
+    if (nrow(sub) == 0) return(NULL)
+
+    ymax  <- max(sub$conc_mean_pg, na.rm = TRUE)
+    y_bar <- ymax * 1.30
+    y_lbl <- ymax * 1.55
+
+    p_val <- if (nrow(st) > 0 && !is.na(st$p_two_sided)) as.numeric(st$p_two_sided) else NA
+    label <- p_to_label(p_val)
+    if (is.null(label)) return(NULL)
+
+    data.frame(
+      Group = grp, x1 = 1, x2 = 2,
+      y_bar = y_bar, y_lbl = y_lbl, label = label,
+      stringsAsFactors = FALSE
+    )
+  })
+  do.call(rbind, Filter(Negate(is.null), rows))
+}
+```
+
+```{r fn_make_panel}
+make_panel <- function(cyt, y_label = TRUE, interaction_annot = FALSE,
+                       lod_line = FALSE, lod_val = NULL) {
+  d     <- all_data[all_data$cytokine == cyt & !is.na(all_data$conc_mean_pg), ]
+  brk   <- make_bracket_df(cyt, all_data, stats_all)
+
+  display_name <- CYT_LABELS[cyt]
+
+  y_max_data <- max(d$conc_mean_pg, na.rm = TRUE)
+  highest    <- if (!is.null(brk) && nrow(brk) > 0)
+                  max(y_max_data, max(brk$y_lbl)) else y_max_data
+  y_ceiling  <- highest * 10^LOG_HEADROOM
+
+  p <- ggplot(d, aes(x = Pathogen, y = conc_mean_pg)) +
+    geom_line(aes(group = donor), color = "grey65",
+              linewidth = 0.6, alpha = 0.8) +
+    geom_point(aes(color = Group), size = 3.2, alpha = 0.9) +
+    scale_color_manual(values = group_col, guide = "none") +
+    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    facet_wrap(~ Group, nrow = 1) +
+    labs(
+      title = display_name,
+      x     = NULL,
+      y     = if (y_label) "Concentration (pg/mL)" else NULL
+    ) +
+    scale_y_log10(labels = function(x) format(x, big.mark = ",",
+                                               scientific = FALSE)) +
+    coord_cartesian(ylim = c(NA, y_ceiling)) +
+    theme_classic(base_size = 13) +
+    theme(
+      strip.background = element_rect(fill = "grey92", color = NA),
+      strip.text       = element_text(face = "bold", size = 12),
+      panel.spacing    = unit(0.8, "lines"),
+      axis.text        = element_text(size = 11),
+      axis.text.x      = element_text(size = 10),
+      plot.title       = element_text(face = "bold.italic", size = 13, hjust = 0.5),
+      axis.title.y     = element_text(size = 11)
+    )
+
+  # LOD reference line (CXCL2 CF DMSO facet only)
+  if (lod_line && !is.null(lod_val)) {
+    lod_lbl_df <- data.frame(
+      Pathogen     = factor("PC", levels = c("PC", "PA")),
+      conc_mean_pg = lod_val * 1.18,
+      Group        = factor("CF DMSO", levels = c("WT", "CF DMSO", "CF ETI")),
+      label        = "LOD"
+    )
+    p <- p +
+      geom_hline(
+        data = data.frame(
+          Group = factor("CF DMSO", levels = c("WT", "CF DMSO", "CF ETI")),
+          y     = lod_val),
+        aes(yintercept = y),
+        linetype = "dashed", color = "grey40", linewidth = 0.5,
+        inherit.aes = FALSE) +
+      geom_text(data = lod_lbl_df,
+                aes(x = Pathogen, y = conc_mean_pg, label = label),
+                size = 3, color = "grey40", hjust = -2.8,
+                inherit.aes = FALSE)
+  }
+
+  # Within-group significance brackets (two-sided p-values from stats CSV)
+  if (!is.null(brk) && nrow(brk) > 0) {
+    brk$Group    <- factor(brk$Group,    levels = c("WT", "CF DMSO", "CF ETI"))
+    brk$Pathogen <- factor("PC",         levels = c("PC", "PA"))
+
+    for (i in seq_len(nrow(brk))) {
+      b <- brk[i, ]
+      g <- b$Group
+
+      seg_df   <- data.frame(Group = factor(g, levels = c("WT","CF DMSO","CF ETI")),
+                              Pathogen = factor("PC", levels = c("PC","PA")),
+                              x = 1, xend = 2, y = b$y_bar, yend = b$y_bar)
+      ltick_df <- data.frame(Group = factor(g, levels = c("WT","CF DMSO","CF ETI")),
+                              Pathogen = factor("PC", levels = c("PC","PA")),
+                              x = 1, xend = 1, y = b$y_bar / 1.10, yend = b$y_bar)
+      rtick_df <- data.frame(Group = factor(g, levels = c("WT","CF DMSO","CF ETI")),
+                              Pathogen = factor("PC", levels = c("PC","PA")),
+                              x = 2, xend = 2, y = b$y_bar / 1.10, yend = b$y_bar)
+      lbl_df   <- data.frame(Group = factor(g, levels = c("WT","CF DMSO","CF ETI")),
+                              Pathogen = factor("PC", levels = c("PC","PA")),
+                              x = 1.5, y = b$y_lbl, label = b$label)
+
+      p <- p +
+        geom_segment(data = seg_df,
+                     aes(x = x, xend = xend, y = y, yend = yend),
+                     inherit.aes = FALSE, color = "black", linewidth = 0.5) +
+        geom_segment(data = ltick_df,
+                     aes(x = x, xend = xend, y = y, yend = yend),
+                     inherit.aes = FALSE, color = "black", linewidth = 0.5) +
+        geom_segment(data = rtick_df,
+                     aes(x = x, xend = xend, y = y, yend = yend),
+                     inherit.aes = FALSE, color = "black", linewidth = 0.5) +
+        geom_text(data = lbl_df, aes(x = x, y = y, label = label),
+                  inherit.aes = FALSE, size = 3.2, vjust = 0)
+    }
+  }
+
+  # ETI x PA14 interaction annotation (CCL20 only); p-value from stats CSV
+  if (interaction_annot) {
+    int_st <- stats_all[stats_all$cytokine == cyt &
+                          grepl("interaction", stats_all$comparison), ]
+    if (nrow(int_st) > 0) {
+      int_p   <- as.numeric(int_st$p_two_sided[1])
+      int_lbl <- paste0("ETI\u00d7PA14 interaction: p = ",
+                        formatC(int_p, format = "f", digits = 4),
+                        " (lmer LRT)")
+      p <- p +
+        labs(subtitle = int_lbl) +
+        theme(plot.subtitle = element_text(size = 10, hjust = 0.5,
+                                           color = "#333333", face = "italic",
+                                           margin = margin(b = 4)))
+    }
+  }
+  p
+}
+```
+
+```{r validation_figure}
+p_ccl20 <- make_panel("CCL20", y_label = TRUE,  interaction_annot = TRUE)
+p_cxcl2 <- make_panel("CXCL2", y_label = FALSE, lod_line = TRUE, lod_val = CXCL2_LOD)
+p_il8   <- make_panel("IL-8",  y_label = FALSE)
+
+fig_valid <- p_ccl20 + p_cxcl2 + p_il8 +
+  plot_layout(ncol = 3, widths = c(1, 1, 1)) +
+  plot_annotation(
+    tag_levels = "A",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+cairo_pdf(OUT_FIG_VALID, width = 13, height = 5.5)
+print(fig_valid)
+invisible(dev.off())
+cat(sprintf("Validation figure written to %s\n", OUT_FIG_VALID))
+```
+
+---
+
+# Section 7 — Manuscript figure
+
+CF DMSO | CF ETI | WT group order. Grey lines and points (no per-donor colors).
+Cross-panel ETI×PA14 interaction bracket on MIP-3α page only. Within-group
+brackets shown for every group reaching two-sided p < 0.10. All p-values read
+from `ELISA_summary_statistics.csv` — no hard-coded values.
+
+```{r manuscript_constants}
+# ---- Read p-values from stats CSV -------------------------------------------
+stats_ms <- read.csv(OUT_STATS_CSV, stringsAsFactors = FALSE)
+
+get_p <- function(cyt, comp_pattern) {
+  row <- stats_ms[stats_ms$cytokine == cyt &
+                    grepl(comp_pattern, stats_ms$comparison), ]
+  if (nrow(row) == 0 || is.na(row$p_two_sided[1])) return(NA_real_)
+  as.numeric(row$p_two_sided[1])
+}
+
+# Within-group two-sided p for every (cytokine, group) combination.
+# The figure code will draw a bracket where p_two_sided < WITHIN_BRACKET_THRESHOLD.
+within_p_table <- list(
+  CCL20 = list(`CF DMSO` = get_p("CCL20", "PA vs PC \\| CF DMSO"),
+               `CF ETI`  = get_p("CCL20", "PA vs PC \\| CF ETI"),
+               `WT`      = get_p("CCL20", "PA vs PC \\| WT")),
+  CXCL2 = list(`CF DMSO` = get_p("CXCL2", "PA vs PC \\| CF DMSO"),
+               `CF ETI`  = get_p("CXCL2", "PA vs PC \\| CF ETI"),
+               `WT`      = get_p("CXCL2", "PA vs PC \\| WT")),
+  `IL-8`= list(`CF DMSO` = get_p("IL-8",  "PA vs PC \\| CF DMSO"),
+               `CF ETI`  = get_p("IL-8",  "PA vs PC \\| CF ETI"),
+               `WT`      = get_p("IL-8",  "PA vs PC \\| WT"))
+)
+
+# ETI x PA14 interaction (lmer LRT): shown on MIP-3a row only
+lrt_p_ccl20 <- get_p("CCL20", "interaction")
+
+# ---- p-value formatter (AJP Lung: exact, no "ns") ---------------------------
+fmt_p <- function(p) {
+  if (is.null(p) || is.na(p)) return(NA_character_)
+  if (p < 0.0001) return("p < 0.0001")
+  paste0("p = ", formatC(round(p, 4), digits = 4, format = "f"))
+}
+
+# ---- Cytokine display names -------------------------------------------------
+CYT_MS <- list(
+  CCL20  = list(title = "MIP-3\u03b1 (CCL20)"),
+  CXCL2  = list(title = "GRO\u03b2 (CXCL2)"),
+  `IL-8` = list(title = "IL-8 (CXCL8)")
+)
+
+# ---- Bracket display rule ---------------------------------------------------
+# Two-sided p threshold for drawing a within-group bracket.
+WITHIN_BRACKET_THRESHOLD <- 0.10
+
+# ---- Cross-panel LRT bracket geometry (CCL20 row only) ----------------------
+# Bracket spans the PA14 x-position in the CF DMSO panel to the PA14
+# x-position in the CF ETI panel.
+# Panel rel_widths: CF DMSO (1.0) | CF ETI (1.3) | WT (1.3)  total = 3.6
+BRACK_X_LEFT  <- 0.228
+BRACK_X_RIGHT <- 0.531
+BRACK_X_MID   <- (BRACK_X_LEFT + BRACK_X_RIGHT) / 2
+BRACK_Y_TOP   <- 0.86
+BRACK_Y_TICK  <- 0.84
+BRACK_Y_LABEL <- 0.88
+
+LOG_HEADROOM_MS <- 0.22
+```
+
+```{r fn_make_group_panel}
+# Builds a single-group panel (one of CF DMSO, CF ETI, WT) for the
+# manuscript figure. Grey30 for all lines and points.
+
+make_group_panel <- function(cyt_key, group_label, y_lim,
+                             within_bracket = NULL,
+                             show_yaxis     = FALSE,
+                             dagger         = FALSE) {
+  d_ms <- read.csv(OUT_DATA_CSV, stringsAsFactors = FALSE)
+  d_ms$Pathogen <- factor(d_ms$Pathogen, levels = c("PC", "PA"))
+  d_ms$Group    <- factor(d_ms$Group,    levels = c("CF DMSO", "CF ETI", "WT"))
+  d_ms$cytokine <- factor(d_ms$cytokine, levels = c("CCL20", "CXCL2", "IL-8"))
+
+  sub <- d_ms[d_ms$cytokine == cyt_key &
+                d_ms$Group    == group_label &
+                !is.na(d_ms$conc_mean_pg) & d_ms$conc_mean_pg > 0, ]
+
+  y_data_max   <- max(log10(sub$conc_mean_pg), na.rm = TRUE)
+  y_brack_top  <- 10^(y_data_max + LOG_HEADROOM_MS * 0.75)
+  y_brack_tick <- 10^(y_data_max + LOG_HEADROOM_MS * 0.30)
+  y_brack_lab  <- 10^(y_data_max + LOG_HEADROOM_MS * 0.90)
+
+  p <- ggplot(sub, aes(x = Pathogen, y = conc_mean_pg, group = donor)) +
+    geom_line(linewidth = 0.9, alpha = 0.75, color = "grey30") +
+    geom_point(size = 3.0, shape = 16, color = "grey30") +
+    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    scale_y_log10(
+      limits = y_lim,
+      labels = function(x) format(x, big.mark = ",", scientific = FALSE)
+    ) +
+    coord_cartesian(clip = "off") +
+    ggtitle(if (dagger) paste0(group_label, "\u2020") else group_label) +
+    labs(x   = NULL,
+         y   = if (show_yaxis) "Concentration (pg/mL)" else NULL) +
+    theme_classic(base_size = 13) +
+    theme(
+      plot.title       = element_text(face = "bold", size = 12, hjust = 0.5),
+      plot.margin      = margin(t = 32, r = 6, b = 6,
+                                l = if (show_yaxis) 6 else 2),
+      axis.text        = element_text(size = 11),
+      axis.title.y     = element_text(size = 11),
+      axis.text.y      = if (!show_yaxis) element_blank()
+                         else element_text(size = 11),
+      axis.ticks.y     = if (!show_yaxis) element_blank()
+                         else element_line(),
+      panel.background = element_rect(fill = "white", color = NA)
+    )
+
+  if (!is.null(within_bracket)) {
+    bdf <- data.frame(
+      x = c(1,            1,            2,            2),
+      y = c(y_brack_tick, y_brack_top, y_brack_top, y_brack_tick)
+    )
+    ldf <- data.frame(x = 1.5, y = y_brack_lab, label = within_bracket)
+    p <- p +
+      geom_line(data = bdf, aes(x = x, y = y),
+                inherit.aes = FALSE, color = "black", linewidth = 0.45) +
+      geom_text(data = ldf, aes(x = x, y = y, label = label),
+                inherit.aes = FALSE, size = 3.6, hjust = 0.5, vjust = 0)
+  }
+  p
+}
+```
+
+```{r fn_make_cytokine_row}
+# Builds one cytokine row of the manuscript figure (CF DMSO | CF ETI | WT)
+# with a within-group bracket drawn on each panel whose two-sided p is below
+# WITHIN_BRACKET_THRESHOLD. Cross-panel LRT bracket is drawn only when lrt_p
+# is non-NA (i.e., CCL20).
+#
+# within_p_list: named list with keys "CF DMSO", "CF ETI", "WT", values
+#                are scalar two-sided p-values (or NA).
+
+make_cytokine_row <- function(cyt_key, within_p_list, lrt_p) {
+  title <- CYT_MS[[cyt_key]]$title
+
+  d_ms <- read.csv(OUT_DATA_CSV, stringsAsFactors = FALSE)
+  d_ms$Group    <- factor(d_ms$Group,    levels = c("CF DMSO", "CF ETI", "WT"))
+  d_ms$cytokine <- factor(d_ms$cytokine, levels = c("CCL20", "CXCL2", "IL-8"))
+
+  sub_all <- d_ms[d_ms$cytokine == cyt_key &
+                    !is.na(d_ms$conc_mean_pg) & d_ms$conc_mean_pg > 0, ]
+  y_min <- 10^(min(log10(sub_all$conc_mean_pg), na.rm = TRUE) - 0.12)
+  y_max <- 10^(max(log10(sub_all$conc_mean_pg), na.rm = TRUE) + LOG_HEADROOM_MS)
+
+  # Determine if any group will have a bracket (so we can reserve y-headroom)
+  any_bracket <- any(vapply(within_p_list, function(p) {
+    !is.null(p) && !is.na(p) && p < WITHIN_BRACKET_THRESHOLD
+  }, logical(1)))
+  if (any_bracket) {
+    y_max <- 10^(log10(y_max) + LOG_HEADROOM_MS * 0.5)
+  }
+  y_lim <- c(y_min, y_max)
+
+  # Build the bracket label (or NULL) for each group
+  make_label <- function(grp) {
+    p <- within_p_list[[grp]]
+    if (is.null(p) || is.na(p) || p >= WITHIN_BRACKET_THRESHOLD) return(NULL)
+    fmt_p(p)
+  }
+  lbl_dmso <- make_label("CF DMSO")
+  lbl_eti  <- make_label("CF ETI")
+  lbl_wt   <- make_label("WT")
+
+  # CF DMSO carries y-axis (leftmost); CF ETI and WT do not
+  p_dmso <- make_group_panel(cyt_key, "CF DMSO", y_lim,
+                              within_bracket = lbl_dmso,
+                              show_yaxis = TRUE)
+  p_eti  <- make_group_panel(cyt_key, "CF ETI",  y_lim,
+                              within_bracket = lbl_eti,
+                              show_yaxis = FALSE)
+  p_wt   <- make_group_panel(cyt_key, "WT",      y_lim,
+                              within_bracket = lbl_wt,
+                              show_yaxis = FALSE)
+
+  row_panels <- plot_grid(p_dmso, p_eti, p_wt,
+                          nrow = 1, rel_widths = c(1.0, 1.3, 1.3),
+                          align = "h", axis = "tb")
+
+  title_grob <- ggdraw() +
+    draw_label(title, fontface = "bold", size = 13, x = 0.5, hjust = 0.5)
+
+  row <- plot_grid(title_grob, row_panels,
+                   ncol = 1, rel_heights = c(0.10, 1))
+
+  # Cross-panel ETI x PA14 interaction bracket (MIP-3a only)
+  if (!is.null(lrt_p) && !is.na(lrt_p)) {
+    lrt_label <- paste0("ETI \u00d7 PA14 interaction: ", fmt_p(lrt_p), " (lmer LRT)")
+    row <- ggdraw(row) +
+      draw_line(x = c(BRACK_X_LEFT,  BRACK_X_RIGHT),
+                y = c(BRACK_Y_TOP,   BRACK_Y_TOP),
+                color = "black", linewidth = 0.5) +
+      draw_line(x = c(BRACK_X_LEFT,  BRACK_X_LEFT),
+                y = c(BRACK_Y_TICK,  BRACK_Y_TOP),
+                color = "black", linewidth = 0.5) +
+      draw_line(x = c(BRACK_X_RIGHT, BRACK_X_RIGHT),
+                y = c(BRACK_Y_TICK,  BRACK_Y_TOP),
+                color = "black", linewidth = 0.5) +
+      draw_label(lrt_label,
+                 x = BRACK_X_MID, y = BRACK_Y_LABEL,
+                 hjust = 0.5, vjust = 0,
+                 size = 10.5, fontface = "italic", color = "grey20")
+  }
+  row
+}
+```
+
+```{r manuscript_figure}
+# Build the three rows; pass the per-group p-value list for each cytokine
+row_ccl20 <- make_cytokine_row("CCL20",
+                                within_p_list = within_p_table[["CCL20"]],
+                                lrt_p         = lrt_p_ccl20)
+row_cxcl2 <- make_cytokine_row("CXCL2",
+                                within_p_list = within_p_table[["CXCL2"]],
+                                lrt_p         = NULL)
+row_il8   <- make_cytokine_row("IL-8",
+                                within_p_list = within_p_table[["IL-8"]],
+                                lrt_p         = NULL)
+
+# Stack onto a single page; row 1 gets a small height bonus for the LRT bracket
+combined <- cowplot::plot_grid(
+  row_ccl20, row_cxcl2, row_il8,
+  ncol        = 1,
+  rel_heights = c(1.05, 1, 1)
+)
+
+cairo_pdf(OUT_FIG_MANSCPT, width = 10, height = 15.6)
+print(combined)
+invisible(dev.off())
+
+cat(sprintf("\nManuscript figure written to %s\n", OUT_FIG_MANSCPT))
+
+# Console echo of brackets actually drawn, for QC
+cat("\nBrackets drawn (two-sided p < ", WITHIN_BRACKET_THRESHOLD, "):\n", sep = "")
+for (cyt in names(within_p_table)) {
+  for (grp in c("CF DMSO", "CF ETI", "WT")) {
+    p <- within_p_table[[cyt]][[grp]]
+    if (!is.null(p) && !is.na(p) && p < WITHIN_BRACKET_THRESHOLD) {
+      cat(sprintf("  %-6s %-8s : %s\n", cyt, grp, fmt_p(p)))
+    }
+  }
+}
+```
+
+---
+
+# Session info
+
+```{r session_info}
+sessionInfo()
+```

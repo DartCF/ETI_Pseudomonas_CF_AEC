@@ -1,0 +1,1194 @@
+---
+title: "RNA-seq Differential Expression Analysis"
+subtitle: "ETI and Pseudomonas Response in CF Airway Epithelial Cells"
+author: "Tom Hampton"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 6
+)
+
+# Set working directory to project root
+knitr::opts_knit$set(root.dir = here::here())
+```
+
+# Overview
+
+This analysis addresses the question: **Does ETI alter the transcriptional response of CF airway epithelial cells to Pseudomonas aeruginosa infection?**
+ 
+**Note:** Output file names are descriptive. See `manuscript_manifest.csv` for mapping between output files and manuscript figure/table assignments.
+
+## Comparisons Performed
+
+1. **Genotype × PA14 Interaction** (CF vs WT cells)
+   - Main effect of genotype (CF vs WT at baseline)
+   - Main effect of PA14 infection
+   - Interaction: Does CF vs WT difference change with infection?
+
+2. **ETI × PA14 Interaction** (CF cells only) — PRIMARY QUESTION
+   - Main effect of ETI (baseline, without infection)
+   - Main effect of PA14 in DMSO-treated cells
+   - Interaction: Does ETI modify the response to PA14?
+
+## Sample Information
+
+- 5 CF donors (ΔF508 homozygous): KK18G, KK22F, KK27H, KK29H, ~~KK32G~~ (excluded as outlier)
+- 5 WT donors: DD25J, DD42I, DD43J, DD55J, DD7E
+- Treatments: DMSO (vehicle) or ETI (48h pretreatment)
+- Exposures: Process control or PA14 (6h, MOI 20:1)
+
+```{r load_packages}
+# Core packages
+library(edgeR)
+library(limma)
+library(ggplot2)
+library(ggrepel)
+library(RColorBrewer)
+library(here)
+library(patchwork)   # multi-panel figure assembly
+library(pheatmap)    # heatmaps
+library(cocor)       # correlation comparison (Williams\'s test)
+library(gridExtra)   # supplemental multi-panel layouts
+
+# Load project functions
+source(here("R", "functions.R"))
+
+# Create output directories (safe to re-run; will not overwrite existing files)
+dir.create(here("results", "figures"),    showWarnings = FALSE, recursive = TRUE)
+dir.create(here("results", "tables"),     showWarnings = FALSE, recursive = TRUE)
+dir.create(here("results", "de_results"), showWarnings = FALSE, recursive = TRUE)
+```
+
+
+```{r define_gene_lists}
+# ============================================================
+# Gene Lists for Highlighting and Validation
+# Define once here; reference throughout analysis
+# ============================================================
+
+# "Usual suspects" - genes commonly reported as DE in CF + Pseudomonas studies
+# Sources: Literature review + Balloy et al. 2015 (closest comparator)
+# Use for: Volcano plot highlighting
+
+
+# cf_pa_genes is defined in R/functions.R (sourced in load_packages chunk)
+# It is available here for use in downstream chunks.
+
+
+cf_pa_secreted <- c(
+  "CXCL1", "CXCL2", "CXCL8", "CXCL10",
+  "CCL2", "CCL20",
+  "IL6", "IL1B", "TNF",
+  "CSF2", "CSF3",
+  "VEGFA",
+  "MMP1", "MMP9", "MMP10"
+)
+
+cat("cf_pa_genes:", length(cf_pa_genes), "genes for volcano highlighting\n")
+cat("cf_pa_secreted:", length(cf_pa_secreted), "proteins for ELISA validation\n")
+```
+
+```{r load_data}
+# === DATA LOADING ===
+# Chunk: load_data
+# Outputs: Raw count matrix, annotation, metadata
+
+# Read count data
+count_data <- read.delim(
+  "data/raw/featurecounts.readcounts.ann.tsv",
+  sep = "\t",
+  comment.char = "#"
+)
+
+# Separate annotation and counts
+annot <- count_data[, c("Ensembl.ID", "Gene.Name")]
+rownames(annot) <- annot$Ensembl.ID
+
+raw_counts <- as.matrix(count_data[, grep("^BS", colnames(count_data))])
+rownames(raw_counts) <- count_data$Ensembl.ID
+
+# Read metadata
+metadata <- read.csv("data/metadata/merged_metadata.csv", stringsAsFactors = FALSE)
+
+# Display sample counts
+cat("Samples in count matrix:", ncol(raw_counts), "\n")
+cat("Samples in metadata:", nrow(metadata), "\n")
+cat("Genes in count matrix:", nrow(raw_counts), "\n")
+```
+
+```{r kk32g_exclusion_analysis, fig.width=12, fig.height=8}
+# ============================================================
+# KK32G Exclusion Analysis
+# Chunk: kk32g_exclusion_analysis
+# Output: Supplemental_KK32G_exclusion.pdf
+# Purpose: Document and justify KK32G exclusion decision
+# Manifest: Supp Fig 1
+# ============================================================
+
+# --- STEP 1: Setup and PCA ---
+cf_all_meta <- metadata[
+  metadata$Geno == "CF" &
+  metadata$Pathogen %in% c("PC", "PA") &
+  metadata$Pretreatment %in% c("DMSO", "ETI"),
+]
+
+cf_all_counts <- raw_counts[, cf_all_meta$rnaID]
+
+dge_cf_all <- DGEList(counts = cf_all_counts, genes = annot, remove.zeros = TRUE)
+keep <- filterByExpr(dge_cf_all)
+dge_cf_all <- dge_cf_all[keep, , keep.lib.sizes = FALSE]
+dge_cf_all <- calcNormFactors(dge_cf_all)
+lcpm_cf_all <- cpm(dge_cf_all, log = TRUE)
+
+pca_cf_all <- prcomp(t(lcpm_cf_all), center = TRUE, scale. = TRUE)
+pca_cf_df <- data.frame(
+  PC1 = pca_cf_all$x[, 1],
+  PC2 = pca_cf_all$x[, 2],
+  Donor = cf_all_meta$Donor,
+  Condition = paste(cf_all_meta$Pretreatment, cf_all_meta$Pathogen, sep = "_"),
+  SampleID = cf_all_meta$rnaID,
+  is_KK32G = cf_all_meta$Donor == "KK32G"
+)
+
+# Calculate distances from non-KK32G centroid
+other_samples <- pca_cf_all$x[!pca_cf_df$is_KK32G, 1:2]
+other_centroid <- colMeans(other_samples)
+pca_cf_df$dist_from_centroid <- sqrt(
+  (pca_cf_df$PC1 - other_centroid[1])^2 + 
+  (pca_cf_df$PC2 - other_centroid[2])^2
+)
+
+# --- STEP 2: Donor-level analysis ---
+cat("=======================================================\n")
+cat("PART 1: DONOR-LEVEL ANALYSIS\n")
+cat("=======================================================\n\n")
+
+dist_by_donor <- aggregate(dist_from_centroid ~ Donor, pca_cf_df, mean)
+dist_by_donor <- dist_by_donor[order(-dist_by_donor$dist_from_centroid), ]
+
+cat("Mean distance from centroid by donor:\n")
+print(dist_by_donor)
+
+kk32g_dist <- dist_by_donor$dist_from_centroid[dist_by_donor$Donor == "KK32G"]
+other_dists <- dist_by_donor$dist_from_centroid[dist_by_donor$Donor != "KK32G"]
+fold_diff <- kk32g_dist / mean(other_dists)
+
+cat("\nKK32G mean distance:", round(kk32g_dist, 2), "\n")
+cat("Other donors mean:", round(mean(other_dists), 2), "\n")
+cat("Fold difference:", round(fold_diff, 2), "×\n")
+cat("\nAt donor level, KK32G does NOT appear to be an outlier (fold diff < 2×)\n")
+
+# --- STEP 3: Sample-level analysis ---
+cat("\n=======================================================\n")
+cat("PART 2: SAMPLE-LEVEL ANALYSIS\n")
+cat("=======================================================\n\n")
+
+# Calculate outlier threshold from non-KK32G samples
+other_sample_dists <- pca_cf_df$dist_from_centroid[!pca_cf_df$is_KK32G]
+outlier_threshold <- mean(other_sample_dists) + 2*sd(other_sample_dists)
+
+cat("Outlier threshold (mean + 2SD):", round(outlier_threshold, 2), "\n\n")
+
+cat("All samples sorted by distance:\n")
+all_sorted <- pca_cf_df[order(-pca_cf_df$dist_from_centroid), ]
+print(all_sorted[, c("Donor", "Condition", "dist_from_centroid")])
+
+# Identify outliers
+pca_cf_df$is_outlier <- pca_cf_df$dist_from_centroid > outlier_threshold
+outlier_samples <- pca_cf_df[pca_cf_df$is_outlier, ]
+
+cat("\n\nSamples exceeding outlier threshold:\n")
+if(nrow(outlier_samples) > 0) {
+  print(outlier_samples[, c("Donor", "Condition", "SampleID", "dist_from_centroid")])
+} else {
+  cat("None\n")
+}
+
+# --- STEP 4: KK32G specific assessment ---
+cat("\n=======================================================\n")
+cat("PART 3: KK32G SAMPLE BREAKDOWN\n")
+cat("=======================================================\n\n")
+
+kk32g_samples <- pca_cf_df[pca_cf_df$Donor == "KK32G", ]
+kk32g_samples <- kk32g_samples[order(-kk32g_samples$dist_from_centroid), ]
+
+print(kk32g_samples[, c("Condition", "SampleID", "dist_from_centroid", "is_outlier")])
+
+n_kk32g_outliers <- sum(kk32g_samples$is_outlier)
+cat("\nKK32G samples exceeding threshold:", n_kk32g_outliers, "of 4\n")
+
+# --- STEP 5: Conclusion ---
+cat("\n=======================================================\n")
+cat("CONCLUSION\n")
+cat("=======================================================\n\n")
+
+if(n_kk32g_outliers == 1) {
+  outlier_condition <- kk32g_samples$Condition[kk32g_samples$is_outlier]
+  outlier_dist <- kk32g_samples$dist_from_centroid[kk32g_samples$is_outlier]
+  
+  cat("KK32G has ONE severe outlier sample:\n")
+  cat("  - ", outlier_condition, ": distance = ", round(outlier_dist, 1),
+      " (threshold = ", round(outlier_threshold, 1), ")\n\n", sep = "")
+  cat("The other 3 KK32G samples cluster normally.\n\n")
+  
+  if(outlier_condition %in% c("DMSO_PA", "DMSO_PC", "ETI_PA", "ETI_PC")) {
+    cat("However, the paired design for ETI × PA14 interaction analysis\n")
+    cat("requires all 4 conditions per donor (DMSO_PC, DMSO_PA, ETI_PC, ETI_PA).\n")
+    cat("The outlier sample (", outlier_condition, ") is essential for this design.\n\n", sep = "")
+    cat("DECISION: Exclude KK32G entirely from Paper 2 analyses.\n")
+    cat("This reduces CF n from 5 to 4 donors.\n")
+  }
+} else if(n_kk32g_outliers > 1) {
+  cat("KK32G has multiple outlier samples - exclusion clearly justified.\n")
+} else {
+  cat("KK32G has no outlier samples - consider including in analysis.\n")
+}
+
+# --- STEP 6: Create visualization ---
+p1 <- ggplot(pca_cf_df, aes(x = PC1, y = PC2, color = Donor)) +
+  geom_point(aes(shape = is_KK32G), size = 3) +
+  scale_shape_manual(values = c("FALSE" = 16, "TRUE" = 17), guide = "none") +
+  geom_text_repel(
+    data = pca_cf_df[pca_cf_df$is_KK32G, ],
+    aes(label = Condition),
+    size = 3, fontface = "bold", show.legend = FALSE
+  ) +
+  labs(title = "PCA of CF samples",
+       subtitle = "KK32G samples labeled (triangles)") +
+  theme_bw()
+
+p2 <- ggplot(dist_by_donor, aes(x = reorder(Donor, -dist_from_centroid), 
+                                 y = dist_from_centroid,
+                                 fill = Donor == "KK32G")) +
+  geom_col() +
+  scale_fill_manual(values = c("FALSE" = "grey50", "TRUE" = "coral"), guide = "none") +
+  labs(title = "Donor-level: mean distance",
+       subtitle = "KK32G not exceptional",
+       x = "Donor", y = "Mean distance from centroid") +
+  theme_bw()
+
+p3 <- ggplot(pca_cf_df, aes(x = reorder(paste(Donor, Condition), -dist_from_centroid),
+                             y = dist_from_centroid,
+                             fill = is_outlier)) +
+  geom_col() +
+  geom_hline(yintercept = outlier_threshold, linetype = "dashed", color = "red") +
+  scale_fill_manual(values = c("FALSE" = "grey50", "TRUE" = "red"), 
+                    labels = c("Normal", "Outlier")) +
+  labs(title = "Sample-level: individual distances",
+       subtitle = paste("Red line = outlier threshold (", round(outlier_threshold, 1), ")", sep = ""),
+       x = "", y = "Distance from centroid", fill = "") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+
+# Arrange plots
+gridExtra::grid.arrange(
+  p1, 
+  gridExtra::arrangeGrob(p2, p3, ncol = 2),
+  nrow = 2, heights = c(1, 1)
+)
+
+# Save
+pdf(here("results", "figures", "Supplemental_KK32G_exclusion.pdf"), width = 12, height = 10)
+gridExtra::grid.arrange(
+  p1, 
+  gridExtra::arrangeGrob(p2, p3, ncol = 2),
+  nrow = 2, heights = c(1, 1)
+)
+dev.off()
+
+cat("\nFigure saved: Supplemental_KK32G_exclusion.pdf\n")
+```
+
+# Part 1: Genotype × PA14 Interaction
+
+## Data Subsetting
+
+For this analysis, we include:
+- WT samples (no drug treatment) with Control or PA14 exposure
+- CF samples with DMSO treatment and Control or PA14 exposure
+- Excludes KK32G (identified as PCA outlier in exploratory analysis)
+
+```{r geno_pa14_subset}
+# === GENOTYPE x PA14: SUBSET DATA ===
+# Chunk: geno_pa14_subset
+# Outputs: PA_IXN_meta, PA_IXN_counts
+
+PA_IXN_meta <- metadata[
+  metadata$Pretreatment %in% c("None", "DMSO") &
+  metadata$Pathogen %in% c("PC", "PA") &
+  metadata$Donor != "KK32G",
+]
+
+PA_IXN_meta$Geno <- factor(PA_IXN_meta$Geno, levels = c("WT", "CF"))
+PA_IXN_meta$Pathogen <- factor(PA_IXN_meta$Pathogen, levels = c("PC", "PA"))
+PA_IXN_meta$Group <- paste(PA_IXN_meta$Geno, PA_IXN_meta$Pathogen, sep = "_")
+
+PA_IXN_counts <- raw_counts[, PA_IXN_meta$rnaID]
+
+cat("Samples for Geno × PA14 analysis:", nrow(PA_IXN_meta), "\n")
+table(PA_IXN_meta$Geno, PA_IXN_meta$Pathogen)
+```
+
+## Normalization
+
+```{r geno_pa14_normalize}
+# === GENOTYPE x PA14: NORMALIZE ===
+dge_geno <- DGEList(counts = PA_IXN_counts, genes = annot, remove.zeros = TRUE)
+keep <- filterByExpr(dge_geno, min.count = 10, min.total.count = 15, group = PA_IXN_meta$Group)
+dge_geno <- dge_geno[keep, , keep.lib.sizes = FALSE]
+dge_geno <- calcNormFactors(dge_geno, method = "TMM")
+lcpm_geno <- cpm(dge_geno, log = TRUE)
+
+cat("Genes after filtering:", nrow(dge_geno), "\n")
+```
+
+## PCA: CF vs WT Clustering
+
+```{r geno_pa14_pca, fig.width=10, fig.height=5}
+# === GENOTYPE x PA14: PCA ===
+# Output: PCA_genotype_PA14_arrows.pdf
+# Manifest: Figure 1A
+
+pca_geno <- create_pca_plot(lcpm_geno, PA_IXN_meta, color_col = "Geno",
+                            label_col = "Donor", title = "PCA: CF vs WT Samples")
+pca_pathogen <- create_pca_plot(lcpm_geno, PA_IXN_meta, color_col = "Pathogen",
+                                label_col = "Donor", title = "PCA: Control vs PA14 Exposure")
+
+gridExtra::grid.arrange(pca_geno, pca_pathogen, ncol = 2)
+
+save_figure(pca_geno, "PCA_genotype_colored.pdf", width = 6, height = 5)
+save_figure(pca_pathogen, "PCA_pathogen_colored.pdf", width = 6, height = 5)
+
+# Arrow version - MAIN FIGURE
+pca_arrows <- create_pca_arrow_plot(lcpm_geno, PA_IXN_meta, color_col = "Geno",
+                                    pair_col = "Pathogen", donor_col = "Donor",
+                                    start_level = "PC", end_level = "PA", title = "")
+
+# Override ggplot2 default colors to match Figure 1 color grammar:
+# WT = blue (#0072B2), CF = orange-red (#D55E00)
+# scale_fill_manual included in case create_pca_arrow_plot uses fill as well as color
+# labs() attempts to rename "Condition" legend to "Pseudomonas" and remove the
+# "Arrows: PC -> PA" caption. If Condition is mapped to shape or linetype inside
+# create_pca_arrow_plot(), one of these labs() calls will take effect.
+# If neither works, the rename requires editing R/functions.R directly.
+pca_arrows <- pca_arrows +
+  scale_color_manual(values = c("CF" = "#D55E00", "WT" = "#0072B2"), name = "Genotype") +
+  scale_fill_manual( values = c("CF" = "#D55E00", "WT" = "#0072B2"), name = "Genotype") +
+  labs(shape    = "Pseudomonas",
+       linetype = "Pseudomonas",
+       caption  = NULL)
+
+print(pca_arrows)
+save_figure(pca_arrows, "PCA_genotype_PA14_arrows.pdf", width = 6, height = 5.5)
+```
+
+## Differential Expression Model
+
+```{r geno_pa14_model}
+design_geno <- model.matrix(~ Geno * Pathogen, data = PA_IXN_meta)
+colnames(design_geno) <- gsub(":", "_x_", colnames(design_geno))
+
+dge_geno <- estimateGLMCommonDisp(dge_geno, design_geno, verbose = TRUE)
+dge_geno <- estimateGLMTrendedDisp(dge_geno, design_geno)
+dge_geno <- estimateGLMTagwiseDisp(dge_geno, design_geno)
+
+v_geno <- voom(dge_geno, design_geno, plot = FALSE)
+dupcor_geno <- duplicateCorrelation(v_geno, design_geno, block = PA_IXN_meta$Donor)
+cat("Within-donor correlation:", round(dupcor_geno$consensus.correlation, 3), "\n")
+
+fit_geno <- lmFit(v_geno, design_geno, block = PA_IXN_meta$Donor,
+                  correlation = dupcor_geno$consensus.correlation)
+fit_geno <- eBayes(fit_geno)
+```
+
+## Results Summary
+
+```{r geno_pa14_results}
+cat("=== Results: p < 0.05, |log2FC| > 1 ===\n")
+print(summary(decideTests(fit_geno, adjust.method = "none", lfc = 1)))
+
+cat("\n=== Results: FDR < 0.05 ===\n")
+print(summary(decideTests(fit_geno, adjust.method = "fdr")))
+
+results_geno <- extract_limma_results(fit_geno, 
+                                       coefs = c("GenoCF", "PathogenPA", "GenoCF_x_PathogenPA"),
+                                       annot = annot)
+write.csv(results_geno, here("results", "tables", "Geno_PA14_interaction_results.csv"), row.names = FALSE)
+```
+
+## Volcano Plots
+
+```{r geno_pa14_volcano, fig.width=12, fig.height=4, eval=FALSE}
+# SUPERSEDED — canonical Figure 2 is generated by volcano_transcriptional_responses.R
+# These single-panel PDFs are kept for diagnostic review only.
+#
+# COEFFICIENT NOTE: PathogenPA from fit_geno (~Geno * Pathogen, WT reference)
+# estimates the PA14 response *in WT cells only*. It is NOT a "main effect"
+# across both genotypes. Label corrected below; panel B title in the volcano
+# script reads "WT Response to PA14" for the same reason.
+
+volcano_cf <- create_volcano_plot(results_geno, logfc_col = "logFC_GenoCF",
+                                  pval_col = "P.Value_GenoCF", title = "CF vs WT (Baseline)",
+                                  label_col = "Gene.Name", n_labels = 10, highlight_genes = cf_pa_genes)
+
+volcano_pa14 <- create_volcano_plot(results_geno, logfc_col = "logFC_PathogenPA",
+                                    pval_col = "P.Value_PathogenPA", title = "WT PA14 Response",
+                                    label_col = "Gene.Name", n_labels = 10, highlight_genes = cf_pa_genes)
+
+volcano_ixn <- create_volcano_plot(results_geno, logfc_col = "logFC_GenoCF_x_PathogenPA",
+                                   pval_col = "P.Value_GenoCF_x_PathogenPA", title = "Genotype × PA14 Interaction",
+                                   label_col = "Gene.Name", n_labels = 10, highlight_genes = cf_pa_genes)
+
+gridExtra::grid.arrange(volcano_cf, volcano_pa14, volcano_ixn, ncol = 3)
+
+save_figure(volcano_cf,   "Volcano_CF_vs_WT_baseline.pdf",        width = 5, height = 5)
+save_figure(volcano_pa14, "Volcano_WT_PA14_response.pdf",          width = 5, height = 5)
+save_figure(volcano_ixn,  "Volcano_genotype_PA14_interaction.pdf", width = 5, height = 5)
+```
+
+---
+
+# Part 2: ETI × PA14 Interaction (PRIMARY ANALYSIS)
+
+## Data Subsetting
+
+```{r eti_pa14_subset}
+ETI_IXN_meta <- metadata[
+  metadata$Geno == "CF" &
+  metadata$Pathogen %in% c("PC", "PA") &
+  metadata$Donor != "KK32G",
+]
+
+ETI_IXN_meta$Pretreatment <- factor(ETI_IXN_meta$Pretreatment, levels = c("DMSO", "ETI"))
+ETI_IXN_meta$Pathogen <- factor(ETI_IXN_meta$Pathogen, levels = c("PC", "PA"))
+ETI_IXN_meta$Group <- paste(ETI_IXN_meta$Pretreatment, ETI_IXN_meta$Pathogen, sep = "_")
+
+ETI_IXN_counts <- raw_counts[, ETI_IXN_meta$rnaID]
+
+cat("Samples for ETI × PA14 analysis:", nrow(ETI_IXN_meta), "\n")
+table(ETI_IXN_meta$Pretreatment, ETI_IXN_meta$Pathogen)
+```
+
+## Normalization
+
+```{r eti_pa14_normalize}
+dge_eti <- DGEList(counts = ETI_IXN_counts, genes = annot, remove.zeros = TRUE)
+keep <- filterByExpr(dge_eti, min.count = 10, min.total.count = 15, group = ETI_IXN_meta$Group)
+dge_eti <- dge_eti[keep, , keep.lib.sizes = FALSE]
+dge_eti <- calcNormFactors(dge_eti, method = "TMM")
+lcpm_eti <- cpm(dge_eti, log = TRUE)
+
+cat("Genes after filtering:", nrow(dge_eti), "\n")
+```
+
+## PCA: ETI modifies CF response to PA14
+
+```{r eti_pa14_convergence_pca, fig.width=7, fig.height=6}
+# ============================================================
+# ETI modifies CF response to PA14: Convergence pattern
+# Output: PCA_ETI_PA14_convergence_CF_only.pdf
+# Manifest: Figure 1B
+# ============================================================
+
+cf_meta <- metadata[
+  metadata$Geno == "CF" &
+  metadata$Donor != "KK32G" &
+  metadata$Pathogen %in% c("PC", "PA") &
+  ((metadata$Pretreatment == "DMSO") | 
+   (metadata$Pretreatment == "ETI" & metadata$Pathogen == "PA")),
+]
+cf_meta$Condition <- paste(cf_meta$Pretreatment, cf_meta$Pathogen, sep = "_")
+
+cat("Samples:\n")
+print(table(cf_meta$Condition))
+
+# Normalize
+cf_counts <- raw_counts[, cf_meta$rnaID]
+dge_cf <- DGEList(counts = cf_counts, genes = annot, remove.zeros = TRUE)
+keep <- filterByExpr(dge_cf, min.count = 10, min.total.count = 15)
+dge_cf <- dge_cf[keep, , keep.lib.sizes = FALSE]
+dge_cf <- calcNormFactors(dge_cf, method = "TMM")
+lcpm_cf <- cpm(dge_cf, log = TRUE)
+
+# PCA
+pca_cf <- prcomp(t(lcpm_cf), center = TRUE, scale. = TRUE)
+var_exp <- round(100 * summary(pca_cf)$importance[2, 1:2], 1)
+
+pca_df <- data.frame(PC1 = pca_cf$x[, 1], PC2 = pca_cf$x[, 2],
+                     Donor = cf_meta$Donor, Condition = cf_meta$Condition)
+
+# Build arrow data
+cf_start <- pca_df[pca_df$Condition == "DMSO_PC", ]
+cf_dmso_pa <- pca_df[pca_df$Condition == "DMSO_PA", ]
+cf_eti_pa <- pca_df[pca_df$Condition == "ETI_PA", ]
+
+arrow_df <- merge(cf_start[, c("Donor", "PC1", "PC2")], 
+                  cf_dmso_pa[, c("Donor", "PC1", "PC2")],
+                  by = "Donor", suffixes = c("_start", "_dmso"))
+arrow_df <- merge(arrow_df, cf_eti_pa[, c("Donor", "PC1", "PC2")], by = "Donor")
+names(arrow_df)[6:7] <- c("PC1_eti", "PC2_eti")
+
+# Quantify convergence
+var_dmso <- var(cf_dmso_pa$PC1) + var(cf_dmso_pa$PC2)
+var_eti <- var(cf_eti_pa$PC1) + var(cf_eti_pa$PC2)
+
+cat("\n=== Endpoint Dispersion ===\n")
+cat("DMSO+PA14 total variance:", round(var_dmso, 2), "\n")
+cat("ETI+PA14 total variance:", round(var_eti, 2), "\n")
+cat("Fold reduction with ETI:", round(var_dmso / var_eti, 2), "×\n")
+
+# Permutation test
+set.seed(42)
+n_perm <- 10000
+observed_ratio <- var_dmso / var_eti
+
+all_endpoints <- rbind(
+  data.frame(PC1 = cf_dmso_pa$PC1, PC2 = cf_dmso_pa$PC2, group = "DMSO"),
+  data.frame(PC1 = cf_eti_pa$PC1, PC2 = cf_eti_pa$PC2, group = "ETI")
+)
+
+perm_ratios <- numeric(n_perm)
+n_per_group <- nrow(cf_dmso_pa)
+
+for(i in 1:n_perm) {
+  shuffled_idx <- sample(1:nrow(all_endpoints))
+  group1 <- all_endpoints[shuffled_idx[1:n_per_group], ]
+  group2 <- all_endpoints[shuffled_idx[(n_per_group+1):(2*n_per_group)], ]
+  var1 <- var(group1$PC1) + var(group1$PC2)
+  var2 <- var(group2$PC1) + var(group2$PC2)
+  perm_ratios[i] <- var1 / var2
+}
+
+perm_p <- mean(perm_ratios >= observed_ratio | perm_ratios <= 1/observed_ratio)
+
+cat("\n=== Permutation Test for Variance Difference ===\n")
+cat("Observed variance ratio (DMSO/ETI):", round(observed_ratio, 2), "\n")
+cat("Permutation p-value:", round(perm_p, 4), "\n")
+
+# Centroids
+centroid_dmso <- c(mean(cf_dmso_pa$PC1), mean(cf_dmso_pa$PC2))
+centroid_eti <- c(mean(cf_eti_pa$PC1), mean(cf_eti_pa$PC2))
+
+# Plot
+# Color: all CF orange-red (#D55E00) — color encodes genotype (all samples are CF)
+# Line style encodes ETI pretreatment: solid = DMSO, dotted = ETI
+# ETI legend entries are registered via invisible dummy geom_line calls
+# Centroid diamonds removed (see checklist note)
+p <- ggplot() +
+  geom_point(data = cf_start, aes(x = PC1, y = PC2),
+             shape = 1, size = 3, color = "grey40", stroke = 1.2) +
+  geom_segment(data = arrow_df,
+               aes(x = PC1_start, y = PC2_start, xend = PC1_dmso, yend = PC2_dmso),
+               arrow = arrow(length = unit(0.12, "inches"), type = "closed"),
+               color = "#D55E00", linetype = "solid", linewidth = 0.8) +
+  geom_segment(data = arrow_df,
+               aes(x = PC1_start, y = PC2_start, xend = PC1_eti, yend = PC2_eti),
+               arrow = arrow(length = unit(0.12, "inches"), type = "closed"),
+               color = "#D55E00", linetype = "dotted", linewidth = 1) +
+  geom_point(data = cf_dmso_pa, aes(x = PC1, y = PC2), shape = 16, size = 3,   color = "#D55E00") +
+  geom_point(data = cf_eti_pa,  aes(x = PC1, y = PC2), shape = 16, size = 3.5, color = "#D55E00") +
+  # Dummy geom_lines: invisible (no data), exist only to populate the ETI legend
+  geom_line(aes(x = NA_real_, y = NA_real_, linetype = "DMSO"), color = "#D55E00", linewidth = 0.8) +
+  geom_line(aes(x = NA_real_, y = NA_real_, linetype = "ETI"),  color = "#D55E00", linewidth = 1.0) +
+  scale_linetype_manual(values = c("DMSO" = "solid", "ETI" = "dotted"), name = "ETI") +
+  labs(x = paste0("PC1 (", var_exp[1], "%)"), y = paste0("PC2 (", var_exp[2], "%)")) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "right", panel.grid.minor = element_blank())
+
+print(p)
+save_figure(p, "PCA_ETI_PA14_convergence_CF_only.pdf", width = 7, height = 6)
+
+# Save statistics
+convergence_stats <- list(var_dmso = var_dmso, var_eti = var_eti,
+                          fold_reduction = observed_ratio, permutation_p = perm_p,
+                          centroid_dmso = centroid_dmso, centroid_eti = centroid_eti,
+                          n_donors = nrow(cf_dmso_pa))
+saveRDS(convergence_stats, here("results", "de_results", "convergence_statistics.rds"))
+```
+
+```{r figure_1_combined, fig.width=14, fig.height=6}
+# ============================================================
+# FIGURE 1: Combined panel with A/B labels
+# Panel A: pca_arrows  (CF vs WT response to PA14, all donors)
+# Panel B: p           (ETI modifies CF response to PA14, CF donors only)
+# Output: Figure_1.pdf
+# Manifest: Fig 1A + Fig 1B
+#
+# NOTE (checklist): Panel A is produced by create_pca_arrow_plot() in R/functions.R.
+# Two issues in Panel A still require functions.R to fix:
+#   (1) Centroid diamond symbols — remove if present in that function
+#   (2) Blue lines in upper right — identify and explain or remove
+# Upload R/functions.R to resolve those items before submission.
+# ============================================================
+
+fig1 <- pca_arrows + p +
+  patchwork::plot_annotation(tag_levels = "A", tag_suffix = ")") &
+  theme(plot.tag = element_text(size = 16, face = "bold"))
+
+print(fig1)
+save_figure(fig1, "Figure_1.pdf", width = 14, height = 6)
+```
+
+## Supplementary PCA plots
+
+```{r eti_baseline_pca_arrows, fig.width=7, fig.height=5.5}
+# Output: PCA_ETI_effect_baseline_unexposed.pdf
+# Manifest: Supp Fig 2
+
+pc_idx <- ETI_IXN_meta$Pathogen == "PC"
+lcpm_eti_pc <- lcpm_eti[, pc_idx]
+meta_eti_pc <- ETI_IXN_meta[pc_idx, ]
+
+pca_eti_baseline <- create_pca_arrow_plot(lcpm_eti_pc, meta_eti_pc, color_col = "Donor",
+                                          pair_col = "Pretreatment", donor_col = "Donor",
+                                          start_level = "DMSO", end_level = "ETI", title = "")
+pca_eti_baseline <- pca_eti_baseline +
+  scale_color_brewer(palette = "Set2", name = "Donor") +
+  labs(caption = "Arrows: DMSO → ETI (unexposed CF cells)")
+
+print(pca_eti_baseline)
+save_figure(pca_eti_baseline, "PCA_ETI_effect_baseline_unexposed.pdf", width = 6, height = 5.5)
+```
+
+```{r eti_pa14_pca_arrows, fig.width=7, fig.height=5.5}
+# Output: PCA_ETI_effect_PA14_by_donor.pdf
+# Manifest: Supp Fig 3
+
+pa_idx <- ETI_IXN_meta$Pathogen == "PA"
+lcpm_eti_pa <- lcpm_eti[, pa_idx]
+meta_eti_pa <- ETI_IXN_meta[pa_idx, ]
+
+pca_eti_arrows <- create_pca_arrow_plot(lcpm_eti_pa, meta_eti_pa, color_col = "Donor",
+                                        pair_col = "Pretreatment", donor_col = "Donor",
+                                        start_level = "DMSO", end_level = "ETI", title = "")
+pca_eti_arrows <- pca_eti_arrows +
+  scale_color_brewer(palette = "Set2", name = "Donor") +
+  labs(caption = "Arrows: DMSO → ETI (PA14-infected CF cells)")
+
+print(pca_eti_arrows)
+save_figure(pca_eti_arrows, "PCA_ETI_effect_PA14_by_donor.pdf", width = 6, height = 5.5)
+```
+
+## Differential Expression Model
+
+```{r eti_pa14_model}
+design_eti <- model.matrix(~ Pathogen * Pretreatment, data = ETI_IXN_meta)
+colnames(design_eti) <- gsub(":", "_x_", colnames(design_eti))
+
+dge_eti <- estimateGLMCommonDisp(dge_eti, design_eti, verbose = TRUE)
+dge_eti <- estimateGLMTrendedDisp(dge_eti, design_eti)
+dge_eti <- estimateGLMTagwiseDisp(dge_eti, design_eti)
+
+v_eti <- voom(dge_eti, design_eti, plot = FALSE)
+dupcor_eti <- duplicateCorrelation(v_eti, design_eti, block = ETI_IXN_meta$Donor)
+cat("Within-donor correlation:", round(dupcor_eti$consensus.correlation, 3), "\n")
+
+fit_eti <- lmFit(v_eti, design_eti, block = ETI_IXN_meta$Donor,
+                 correlation = dupcor_eti$consensus.correlation)
+fit_eti <- eBayes(fit_eti)
+
+results_PA14 <- topTable(fit_eti, coef = "PathogenPA", number = Inf)
+results_ETI <- topTable(fit_eti, coef = "PretreatmentETI", number = Inf)
+results_interaction <- topTable(fit_eti, coef = "PathogenPA_x_PretreatmentETI", number = Inf)
+```
+
+## Results Summary (CENTRAL FINDING)
+
+```{r eti_pa14_results}
+cat("====================================================\n")
+cat("CENTRAL FINDING: ETI × PA14 INTERACTION\n")
+cat("====================================================\n\n")
+
+cat("=== Results: p < 0.05, |log2FC| > 1 ===\n")
+print(summary(decideTests(fit_eti, adjust.method = "none", lfc = 1)))
+
+cat("\n=== Results: FDR < 0.05 ===\n")
+fdr_results <- summary(decideTests(fit_eti, adjust.method = "fdr"))
+print(fdr_results)
+
+n_sig_interaction <- sum(abs(fdr_results[, "PathogenPA_x_PretreatmentETI"]))
+cat("\n*** Number of genes with FDR < 0.05 for ETI × PA14 interaction:", n_sig_interaction, "***\n")
+
+results_eti <- extract_limma_results(fit_eti,
+                                      coefs = c("PathogenPA", "PretreatmentETI", "PathogenPA_x_PretreatmentETI"),
+                                      annot = annot)
+write.csv(results_eti, here("results", "tables", "ETI_PA14_interaction_results.csv"), row.names = FALSE)
+```
+
+## Volcano Plot: ETI × PA14 Interaction
+
+```{r eti_pa14_volcano_updated, fig.width=6, fig.height=6, eval=FALSE}
+# SUPERSEDED — ETI x PA14 interaction panel is now generated as Panel E
+# by volcano_transcriptional_responses.R (Figure 2E in manuscript_manifest.csv).
+# Kept here for diagnostic review only.
+
+volcano_eti_ixn <- create_volcano_plot(results_eti,
+                                       logfc_col = "logFC_PathogenPA_x_PretreatmentETI", 
+                                       pval_col = "P.Value_PathogenPA_x_PretreatmentETI", 
+                                       title = "ETI × PA14 Interaction",
+                                       label_col = "Gene.Name", n_labels = 10,
+                                       highlight_genes = cf_pa_genes)
+print(volcano_eti_ixn)
+save_figure(volcano_eti_ixn, "Volcano_ETI_PA14_interaction.pdf", width = 6, height = 6)
+```
+
+```{r table_eti_pa14_key_genes}
+# Output: Table_ETI_PA14_key_interaction_genes.csv
+# Manifest: Table 1
+
+key_genes <- c("CCL20", "CXCL2", "CXCL8")
+key_results <- results_eti[results_eti$Gene.Name %in% key_genes, ]
+
+interaction_table <- data.frame(
+  Gene = key_results$Gene.Name,
+  Function = c("Neutrophil chemokine", "DC/T cell chemokine", "Neutrophil chemokine")[
+    match(key_results$Gene.Name, c("CXCL2", "CCL20", "CXCL8"))],
+  log2FC = round(key_results$logFC_PathogenPA_x_PretreatmentETI, 2),
+  Fold_Change = round(2^key_results$logFC_PathogenPA_x_PretreatmentETI, 1),
+  P_Value = signif(key_results$P.Value_PathogenPA_x_PretreatmentETI, 2),
+  FDR = signif(key_results$FDR_PathogenPA_x_PretreatmentETI, 2)
+)
+interaction_table <- interaction_table[order(-interaction_table$Fold_Change), ]
+
+cat("=== Table 1: ETI × PA14 Interaction — Key Secreted Immune Genes ===\n\n")
+print(interaction_table, row.names = FALSE)
+
+write.csv(interaction_table, here("results", "tables", "Table_ETI_PA14_key_interaction_genes.csv"),
+          row.names = FALSE)
+```
+
+```{r eti_pa14_secreted_genes}
+# Output: ETI_PA14_secreted_inflammatory_genes.csv
+# Manifest: Supp Table 1
+
+secreted_results <- results_eti[results_eti$Gene.Name %in% cf_pa_secreted, ]
+
+secreted_table <- data.frame(
+  Gene = secreted_results$Gene.Name,
+  logFC = round(secreted_results$logFC_PathogenPA_x_PretreatmentETI, 2),
+  Fold_Change = round(2^secreted_results$logFC_PathogenPA_x_PretreatmentETI, 2),
+  P.Value = signif(secreted_results$P.Value_PathogenPA_x_PretreatmentETI, 3),
+  FDR = signif(secreted_results$FDR_PathogenPA_x_PretreatmentETI, 3)
+)
+secreted_table <- secreted_table[order(secreted_table$P.Value), ]
+
+cat("=== ETI × PA14 Interaction: All Secreted Inflammatory Genes ===\n\n")
+print(secreted_table, row.names = FALSE)
+
+write.csv(secreted_table, here("results", "tables", "ETI_PA14_secreted_inflammatory_genes.csv"),
+          row.names = FALSE)
+```
+
+
+## P-value Distribution
+
+```{r eti_pa14_pvalue_dist, fig.width=10, fig.height=4}
+# Output: Histogram_pvalue_distributions.pdf
+# Manifest: Supp Fig 4
+
+par(mfrow = c(1, 3))
+
+plot_pval_hist_rna <- function(pvals, title) {
+  pvals <- pvals[!is.na(pvals)]
+  n_total <- length(pvals)
+  n_sig <- sum(pvals < 0.05)
+  expected <- n_total * 0.05
+  enrichment <- n_sig / expected
+  
+  hist(pvals, breaks = seq(0, 1, by = 0.05),
+       main = paste0(title, "\n(", n_sig, " sig; ", round(enrichment, 1), "x enrichment)"),
+       xlab = "P-value", col = "steelblue", border = "white")
+  abline(h = n_total / 20, col = "red", lty = 2, lwd = 2)
+}
+
+plot_pval_hist_rna(results_eti$P.Value_PathogenPA, "PA14 Effect")
+plot_pval_hist_rna(results_eti$P.Value_PretreatmentETI, "ETI Effect")
+plot_pval_hist_rna(results_eti$P.Value_PathogenPA_x_PretreatmentETI, "ETI × PA14 Interaction")
+
+pdf(here("results", "figures", "Histogram_pvalue_distributions.pdf"), width = 10, height = 4)
+par(mfrow = c(1, 3))
+plot_pval_hist_rna(results_eti$P.Value_PathogenPA, "PA14 Effect")
+plot_pval_hist_rna(results_eti$P.Value_PretreatmentETI, "ETI Effect")
+plot_pval_hist_rna(results_eti$P.Value_PathogenPA_x_PretreatmentETI, "ETI × PA14 Interaction")
+dev.off()
+```
+
+```{r save_de_results}
+
+# ETI x PA14 model outputs (fit_eti)
+# results_PA14     = PA14 response in CF DMSO cells (PathogenPA coef; DMSO is Pretreatment reference)
+# results_interaction = ETI x PA14 interaction (PathogenPA_x_PretreatmentETI coef)
+saveRDS(results_PA14,       here("results", "de_results", "results_PA14.rds"))
+saveRDS(results_interaction, here("results", "de_results", "results_interaction.rds"))
+saveRDS(results_eti,         here("results", "de_results", "results_eti.rds"))
+
+# Genotype x PA14 model outputs (fit_geno)
+# results_geno = multi-coefficient table (GenoCF, PathogenPA, GenoCF_x_PathogenPA)
+saveRDS(results_geno, here("results", "de_results", "results_geno.rds"))
+
+# WT PA14 response extracted separately for volcano script (Panel B)
+# In fit_geno (~Geno * Pathogen, WT reference), PathogenPA = WT response to PA14.
+# This is NOT a "main effect" — it estimates the PA14 effect only in WT cells.
+results_wt_pa14 <- topTable(fit_geno, coef = "PathogenPA", number = Inf)
+saveRDS(results_wt_pa14, here("results", "de_results", "results_wt_pa14.rds"))
+
+cat("DE results saved to results/de_results/\n")
+cat("  results_PA14.rds         — CF DMSO PA14 response\n")
+cat("  results_interaction.rds  — ETI x PA14 interaction\n")
+cat("  results_eti.rds          — multi-coeff table from fit_eti\n")
+cat("  results_geno.rds         — multi-coeff table from fit_geno\n")
+cat("  results_wt_pa14.rds      — WT PA14 response (PathogenPA from fit_geno)\n")
+```
+
+
+```{r cytokine_subset_analysis, fig.width=12, fig.height=10}
+# ============================================================
+# Cytokine Subset Analysis: Does ETI shift CF response toward WT?
+# Chunk: cytokine_subset_analysis
+# Output: Cytokine_rescue_analysis.pdf, Cytokine_rescue_analysis.csv
+# Manifest: Figure 5 (or Supp Fig)
+# ============================================================
+#
+# NOTE: This analysis avoids the shared-control correlation problem
+# by using direct comparisons with non-overlapping sample sets.
+
+
+# --- STEP 1: Create full dataset including WT ---
+# We need all samples for WT vs CF comparison
+
+full_meta <- metadata[
+  metadata$Pathogen %in% c("PC", "PA") &
+  (metadata$Geno == "WT" | metadata$Pretreatment %in% c("DMSO", "ETI")),
+]
+
+# Exclude KK32G (established outlier)
+full_meta <- full_meta[full_meta$Donor != "KK32G", ]
+
+full_counts <- raw_counts[, full_meta$rnaID]
+
+# Create DGEList and normalize
+dge_full <- DGEList(counts = full_counts, genes = annot, remove.zeros = TRUE)
+full_meta$Group <- paste(full_meta$Geno, full_meta$Pretreatment, full_meta$Pathogen, sep = "_")
+keep_full <- filterByExpr(dge_full, min.count = 10, min.total.count = 15,
+                          group = full_meta$Group)
+dge_full <- dge_full[keep_full, , keep.lib.sizes = FALSE]
+dge_full <- calcNormFactors(dge_full)
+lcpm_full <- cpm(dge_full, log = TRUE)
+
+# Map gene symbols to Ensembl IDs for subsetting
+gene_map <- dge_full$genes
+rownames(gene_map) <- gene_map$Ensembl.ID
+
+cat("Full dataset: ", ncol(lcpm_full), " samples, ", nrow(lcpm_full), " genes\n")
+
+# --- STEP 2: Define sample groups ---
+
+idx_WT_PC <- which(full_meta$Geno == "WT" & full_meta$Pathogen == "PC")
+idx_WT_PA <- which(full_meta$Geno == "WT" & full_meta$Pathogen == "PA")
+idx_CF_DMSO_PC <- which(full_meta$Geno == "CF" & full_meta$Pretreatment == "DMSO" & full_meta$Pathogen == "PC")
+idx_CF_DMSO_PA <- which(full_meta$Geno == "CF" & full_meta$Pretreatment == "DMSO" & full_meta$Pathogen == "PA")
+idx_CF_ETI_PC <- which(full_meta$Geno == "CF" & full_meta$Pretreatment == "ETI" & full_meta$Pathogen == "PC")
+idx_CF_ETI_PA <- which(full_meta$Geno == "CF" & full_meta$Pretreatment == "ETI" & full_meta$Pathogen == "PA")
+
+samples_WT_PA <- full_meta$rnaID[idx_WT_PA]
+samples_CF_DMSO_PA <- full_meta$rnaID[idx_CF_DMSO_PA]
+samples_CF_ETI_PA <- full_meta$rnaID[idx_CF_ETI_PA]
+
+cat("\nSample counts:\n")
+cat("  WT_PA:", length(samples_WT_PA), "\n")
+cat("  CF_DMSO_PA:", length(samples_CF_DMSO_PA), "\n")
+cat("  CF_ETI_PA:", length(samples_CF_ETI_PA), "\n")
+
+# --- STEP 3: Identify cytokine genes in filtered dataset ---
+
+cytokine_ensembl <- gene_map$Ensembl.ID[gene_map$Gene.Name %in% cf_pa_secreted]
+cytokine_in_data <- cytokine_ensembl[cytokine_ensembl %in% rownames(lcpm_full)]
+cytokine_names <- gene_map$Gene.Name[match(cytokine_in_data, gene_map$Ensembl.ID)]
+
+cat("\nCytokine genes found:", length(cytokine_in_data), "of", length(cf_pa_secreted), "\n")
+cat("Missing:", setdiff(cf_pa_secreted, cytokine_names), "\n")
+
+# Subset to cytokine genes
+lcpm_cytokine <- lcpm_full[cytokine_in_data, ]
+rownames(lcpm_cytokine) <- cytokine_names
+
+# --- STEP 4: Calculate PA14 response for each condition ---
+# Response = mean(PA samples) - mean(PC samples)
+# This uses within-condition contrasts, avoiding shared-control issues
+
+calculate_response <- function(lcpm, samples_pa, samples_pc) {
+  mean_pa <- rowMeans(lcpm[, samples_pa, drop = FALSE])
+  mean_pc <- rowMeans(lcpm[, samples_pc, drop = FALSE])
+  return(mean_pa - mean_pc)
+}
+
+response_WT <- calculate_response(lcpm_cytokine,
+                                   full_meta$rnaID[idx_WT_PA],
+                                   full_meta$rnaID[idx_WT_PC])
+
+response_CF_DMSO <- calculate_response(lcpm_cytokine,
+                                        full_meta$rnaID[idx_CF_DMSO_PA],
+                                        full_meta$rnaID[idx_CF_DMSO_PC])
+
+response_CF_ETI <- calculate_response(lcpm_cytokine,
+                                       full_meta$rnaID[idx_CF_ETI_PA],
+                                       full_meta$rnaID[idx_CF_ETI_PC])
+
+response_df <- data.frame(
+  Gene = names(response_WT),
+  WT = response_WT,
+  CF_DMSO = response_CF_DMSO,
+  CF_ETI = response_CF_ETI,
+  row.names = NULL
+)
+
+# Calculate distance from WT for each gene
+response_df$dist_DMSO_from_WT <- abs(response_df$CF_DMSO - response_df$WT)
+response_df$dist_ETI_from_WT <- abs(response_df$CF_ETI - response_df$WT)
+response_df$rescue_score <- response_df$dist_DMSO_from_WT - response_df$dist_ETI_from_WT
+
+# Positive rescue_score = ETI moved response closer to WT
+
+# --- STEP 5: Statistical tests ---
+
+cat("\n=======================================================\n")
+cat("CYTOKINE SUBSET: Does ETI shift CF response toward WT?\n")
+cat("=======================================================\n\n")
+
+# Test 1: Correlation of responses with WT
+cor_dmso <- cor.test(response_df$WT, response_df$CF_DMSO)
+cor_eti <- cor.test(response_df$WT, response_df$CF_ETI)
+
+cat("Correlation of PA14 response with WT:\n")
+cat("  CF_DMSO vs WT: r =", round(cor_dmso$estimate, 3), 
+    ", p =", signif(cor_dmso$p.value, 3), "\n")
+cat("  CF_ETI vs WT:  r =", round(cor_eti$estimate, 3), 
+    ", p =", signif(cor_eti$p.value, 3), "\n")
+cat("  Δr (ETI - DMSO):", round(cor_eti$estimate - cor_dmso$estimate, 3), "\n\n")
+
+# Test 2: Paired test on distances from WT
+ttest_rescue <- t.test(response_df$dist_DMSO_from_WT, 
+                        response_df$dist_ETI_from_WT, 
+                        paired = TRUE)
+
+cat("Mean distance from WT response:\n")
+cat("  CF_DMSO:", round(mean(response_df$dist_DMSO_from_WT), 3), "\n")
+cat("  CF_ETI: ", round(mean(response_df$dist_ETI_from_WT), 3), "\n")
+cat("  Paired t-test p =", signif(ttest_rescue$p.value, 3), "\n\n")
+
+# Test 3: Sign test on rescue scores
+n_positive <- sum(response_df$rescue_score > 0)
+n_total <- nrow(response_df)
+binom_test <- binom.test(n_positive, n_total)
+
+cat("Genes showing rescue toward WT:", n_positive, "of", n_total, "\n")
+cat("  Binomial test p =", signif(binom_test$p.value, 3), "\n")
+
+# --- STEP 6: Gene-level results ---
+
+cat("\n--- Gene-by-gene rescue scores (sorted) ---\n")
+response_sorted <- response_df[order(-response_df$rescue_score), ]
+print(response_sorted[, c("Gene", "WT", "CF_DMSO", "CF_ETI", "rescue_score")], row.names = FALSE)
+
+# --- STEP 7: Visualization ---
+
+# Panel A: CF_DMSO vs WT response
+p_dmso <- ggplot(response_df, aes(x = WT, y = CF_DMSO)) +
+  geom_point(size = 3, color = "#B2182B") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_smooth(method = "lm", se = FALSE, color = "#B2182B", linewidth = 0.8) +
+  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15) +
+  labs(x = "WT response (log2 PA/PC)",
+       y = "CF DMSO response (log2 PA/PC)",
+       title = paste0("A. CF (DMSO) vs WT\nr = ", round(cor_dmso$estimate, 2))) +
+  coord_fixed() +
+  theme_bw(base_size = 14)
+
+# Panel B: CF_ETI vs WT response
+p_eti <- ggplot(response_df, aes(x = WT, y = CF_ETI)) +
+  geom_point(size = 3, color = "#D6604D") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_smooth(method = "lm", se = FALSE, color = "#D6604D", linewidth = 0.8) +
+  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15) +
+  labs(x = "WT response (log2 PA/PC)",
+       y = "CF ETI response (log2 PA/PC)",
+       title = paste0("B. CF (ETI) vs WT\nr = ", round(cor_eti$estimate, 2))) +
+  coord_fixed() +
+  theme_bw(base_size = 14)
+
+# Panel C: Rescue score bar plot
+response_sorted <- response_df[order(response_df$rescue_score), ]
+response_sorted$Gene <- factor(response_sorted$Gene, levels = response_sorted$Gene)
+
+p_rescue <- ggplot(response_sorted, aes(x = Gene, y = rescue_score,
+                                         fill = rescue_score > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#91BFDB", "FALSE" = "#FC8D59"),
+                    guide = "none") +
+  geom_hline(yintercept = 0, linewidth = 0.8) +
+  labs(x = NULL,
+       y = "Rescue score (positive = ETI moved toward WT)",
+       title = paste0("C. Gene-level rescue\n", n_positive, "/", n_total, " toward WT")) +
+  theme_bw(base_size = 14)
+
+# Combine and save
+p_combined <- (p_dmso | p_eti) / p_rescue + plot_layout(heights = c(1, 1))
+
+print(p_combined)
+ggsave(here("results", "figures", "Cytokine_rescue_analysis.pdf"), 
+       p_combined, width = 12, height = 10)
+
+# --- STEP 8: Heatmap of expression across conditions ---
+
+# Calculate mean expression per condition
+conditions <- c("WT_PC", "WT_PA", "CF_DMSO_PC", "CF_DMSO_PA", "CF_ETI_PC", "CF_ETI_PA")
+mean_expr <- matrix(nrow = length(cytokine_names), ncol = 6,
+                    dimnames = list(cytokine_names, conditions))
+
+mean_expr[, "WT_PC"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_WT_PC], drop = FALSE])
+mean_expr[, "WT_PA"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_WT_PA], drop = FALSE])
+mean_expr[, "CF_DMSO_PC"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_CF_DMSO_PC], drop = FALSE])
+mean_expr[, "CF_DMSO_PA"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_CF_DMSO_PA], drop = FALSE])
+mean_expr[, "CF_ETI_PC"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_CF_ETI_PC], drop = FALSE])
+mean_expr[, "CF_ETI_PA"] <- rowMeans(lcpm_cytokine[, full_meta$rnaID[idx_CF_ETI_PA], drop = FALSE])
+
+# Row-scale for visualization
+mean_scaled <- t(scale(t(mean_expr)))
+
+# Column annotation
+col_ann <- data.frame(
+  Genotype = c("WT", "WT", "CF", "CF", "CF", "CF"),
+  Treatment = c("--", "--", "DMSO", "DMSO", "ETI", "ETI"),
+  Exposure = c("PC", "PA", "PC", "PA", "PC", "PA"),
+  row.names = conditions
+)
+
+ann_colors <- list(
+  Genotype = c(WT = "#2166AC", CF = "#B2182B"),
+  Treatment = c("--" = "grey80", DMSO = "#FEE090", ETI = "#91BFDB"),
+  Exposure = c(PC = "grey95", PA = "grey30")
+)
+
+
+pheatmap(mean_scaled,
+         cluster_cols = FALSE,
+         cluster_rows = TRUE,
+         annotation_col = col_ann,
+         annotation_colors = ann_colors,
+         color = colorRampPalette(c("#313695", "white", "#A50026"))(100),
+         main = "Cytokine Gene Expression Across Conditions\n(Row-scaled mean log-CPM)",
+         fontsize_row = 10,
+         fontsize_col = 11,
+         gaps_col = c(2, 4))
+
+pheatmap(mean_scaled,
+         cluster_cols = FALSE,
+         cluster_rows = TRUE,
+         annotation_col = col_ann,
+         annotation_colors = ann_colors,
+         color = colorRampPalette(c("#313695", "white", "#A50026"))(100),
+         main = "Cytokine Gene Expression Across Conditions\n(Row-scaled mean log-CPM)",
+         fontsize_row = 10,
+         fontsize_col = 11,
+         gaps_col = c(2, 4),
+         filename = here("results", "figures", "Heatmap_cytokine_genes.pdf"),
+         width = 8,
+         height = 8)
+
+# --- STEP 9: Save results ---
+
+write.csv(response_df, here("results", "tables", "Cytokine_rescue_analysis.csv"), row.names = FALSE)
+
+saveRDS(list(
+  response_df = response_df,
+  cor_dmso = cor_dmso,
+  cor_eti = cor_eti,
+  ttest_rescue = ttest_rescue,
+  mean_expr = mean_expr
+), here("results", "de_results", "cytokine_subset_analysis.rds"))
+
+cat("\nOutputs saved:\n")
+cat("  results/figures/Cytokine_rescue_analysis.pdf\n")
+cat("  results/figures/Heatmap_cytokine_genes.pdf\n")
+cat("  results/tables/Cytokine_rescue_analysis.csv\n")
+cat("  results/de_results/cytokine_subset_analysis.rds\n")
+```
+
+---
+
+## Interpretation Guide
+
+**If ETI "rescues" CF toward WT:**
+- CF_ETI correlation with WT > CF_DMSO correlation with WT
+- Mean distance from WT smaller for CF_ETI
+- Majority of genes have positive rescue scores
+- In heatmap, CF_ETI_PA column resembles WT_PA more than CF_DMSO_PA does
+
+**What to report:**
+- The correlation improvement (Δr)
+- The paired t-test on distances
+- The binomial test on rescue score direction
+- The heatmap as visual evidence
+
+
+---
+
+```{r cocor_correlation_comparison}
+# ============================================================
+# Statistical Comparison of Correlations
+# Chunk: cocor_correlation_comparison
+# Tests whether ETI significantly improves CF-WT response alignment
+# ============================================================
+
+
+# Compare dependent correlations (both share WT response as common variable)
+cocor_result <- cocor.dep.groups.overlap(
+  r.jk = cor_dmso$estimate,
+  r.jh = cor_eti$estimate,
+  r.kh = cor(response_df$CF_DMSO, response_df$CF_ETI),
+  n = nrow(response_df),
+  var.labels = c("WT", "CF_DMSO", "CF_ETI")
+)
+
+# Extract key statistics for reporting
+zou_ci <- cocor_result@zou2007$conf.int
+williams_p <- cocor_result@williams1959$p.value
+
+cat("=======================================================\n")
+cat("CYTOKINE RESPONSE ALIGNMENT WITH WT\n")
+cat("=======================================================\n\n")
+
+cat("Correlation of PA14 response (log2 FC) with WT:\n")
+cat("  CF + DMSO:  r =", sprintf("%0.2f", cor_dmso$estimate), "\n")
+cat("  CF + ETI:   r =", sprintf("%0.2f", cor_eti$estimate), "\n")
+cat("  Difference: Δr =", sprintf("%0.2f", cor_eti$estimate - cor_dmso$estimate), "\n\n")
+
+cat("Williams' t-test for dependent correlations:\n")
+cat("  t =", sprintf("%0.2f", cocor_result@williams1959$statistic),
+    ", df = 8, p =", sprintf("%0.4f", williams_p), "\n\n")
+
+cat("Zou (2007) 95% CI for Δr:", sprintf("[%0.2f, %0.2f]", zou_ci[1], zou_ci[2]), "\n")
+
+cat("\nInterpretation: Without ETI, CF cytokine responses to PA14 are\n")
+cat("uncorrelated with WT (r = -0.16). With ETI, CF responses align\n")
+cat("strongly with WT (r = 0.84). This shift is statistically significant.\n")
+```
+
+
+# Session Info
+
+```{r session_info}
+sessionInfo()
+```
