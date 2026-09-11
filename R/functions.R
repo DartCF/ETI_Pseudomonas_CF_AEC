@@ -600,12 +600,12 @@ create_pca_arrow_plot <- function(exp_data, metadata, color_col,
     # End points (filled circles)
     geom_point(
       data = end_samples,
-      aes(x = PC1, y = PC2, color = .data[[color_col]], shape = "PA14"),
+      aes(x = PC1, y = PC2, color = .data[[color_col]], shape = "Pa"),
       size = 3
     ) +
     scale_shape_manual(
       name = "Condition",
-      values = c("Unexposed" = 1, "PA14" = 16)
+      values = c("Unexposed" = 1, "Pa" = 16)
     ) +
     guides(
       color = guide_legend(order = 1, override.aes = list(shape = 16, size = 3)),

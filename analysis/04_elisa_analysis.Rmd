@@ -1306,7 +1306,7 @@ make_paired_plot <- function(df, cyt) {
                        name   = NULL) +
     facet_wrap(~ Group, nrow = 1) +
     scale_color_manual(values = cols, name = "Donor") +
-    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    scale_x_discrete(labels = c("PC" = "Control", "PA" = "Pa")) +
     labs(title = paste0(cyt, "  (pg/mL)"), x = NULL, y = "Concentration (pg/mL)") +
     theme_classic(base_size = 14) +
     theme(
@@ -1418,7 +1418,7 @@ make_panel <- function(cyt, y_label = TRUE, interaction_annot = FALSE,
               linewidth = 0.6, alpha = 0.8) +
     geom_point(aes(color = Group), size = 3.2, alpha = 0.9) +
     scale_color_manual(values = group_col, guide = "none") +
-    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    scale_x_discrete(labels = c("PC" = "Control", "PA" = "Pa")) +
     facet_wrap(~ Group, nrow = 1) +
     labs(
       title = display_name,
@@ -1504,7 +1504,7 @@ make_panel <- function(cyt, y_label = TRUE, interaction_annot = FALSE,
                           grepl("interaction", stats_all$comparison), ]
     if (nrow(int_st) > 0) {
       int_p   <- as.numeric(int_st$p_two_sided[1])
-      int_lbl <- paste0("ETI\u00d7PA14 interaction: p = ",
+      int_lbl <- paste0("ETI\u00d7Pa interaction: p = ",
                         formatC(int_p, format = "f", digits = 4),
                         " (lmer LRT)")
       p <- p +
@@ -1627,10 +1627,15 @@ make_group_panel <- function(cyt_key, group_label, y_lim,
   y_brack_tick <- 10^(y_data_max + LOG_HEADROOM_MS * 0.30)
   y_brack_lab  <- 10^(y_data_max + LOG_HEADROOM_MS * 0.90)
 
+  # Control label distinguishes the two unexposed conditions: CF groups
+  # received 0.5% v/v DMSO vehicle; WT received plain basolateral medium
+  # (no DMSO). Relabel at plot time only; metadata coding (PC) is unchanged.
+  control_label <- if (group_label == "WT") "Medium" else "Vehicle"
+
   p <- ggplot(sub, aes(x = Pathogen, y = conc_mean_pg, group = donor)) +
     geom_line(linewidth = 0.9, alpha = 0.75, color = "grey30") +
     geom_point(size = 3.0, shape = 16, color = "grey30") +
-    scale_x_discrete(labels = c("PC" = "Control", "PA" = "PA14")) +
+    scale_x_discrete(labels = c("PC" = control_label, "PA" = "Pa")) +
     scale_y_log10(
       limits = y_lim,
       labels = function(x) format(x, big.mark = ",", scientific = FALSE)
@@ -1732,7 +1737,7 @@ make_cytokine_row <- function(cyt_key, within_p_list, lrt_p) {
 
   # Cross-panel ETI x PA14 interaction bracket (MIP-3a only)
   if (!is.null(lrt_p) && !is.na(lrt_p)) {
-    lrt_label <- paste0("ETI \u00d7 PA14 interaction: ", fmt_p(lrt_p), " (lmer LRT)")
+    lrt_label <- paste0("ETI \u00d7 Pa interaction: ", fmt_p(lrt_p), " (lmer LRT)")
     row <- ggdraw(row) +
       draw_line(x = c(BRACK_X_LEFT,  BRACK_X_RIGHT),
                 y = c(BRACK_Y_TOP,   BRACK_Y_TOP),
