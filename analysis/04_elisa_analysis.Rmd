@@ -1683,7 +1683,7 @@ make_group_panel <- function(cyt_key, group_label, y_lim,
 # within_p_list: named list with keys "CF DMSO", "CF ETI", "WT", values
 #                are scalar two-sided p-values (or NA).
 
-make_cytokine_row <- function(cyt_key, within_p_list, lrt_p) {
+make_cytokine_row <- function(cyt_key, within_p_list, lrt_p, panel_letter = NULL) {
   title <- CYT_MS[[cyt_key]]$title
 
   d_ms <- read.csv(OUT_DATA_CSV, stringsAsFactors = FALSE)
@@ -1731,6 +1731,11 @@ make_cytokine_row <- function(cyt_key, within_p_list, lrt_p) {
 
   title_grob <- ggdraw() +
     draw_label(title, fontface = "bold", size = 13, x = 0.5, hjust = 0.5)
+  if (!is.null(panel_letter)) {
+    title_grob <- title_grob +
+      draw_label(panel_letter, fontface = "bold", size = 14,
+                 x = 0.01, hjust = 0, vjust = 0.5)
+  }
 
   row <- plot_grid(title_grob, row_panels,
                    ncol = 1, rel_heights = c(0.10, 1))
@@ -1761,13 +1766,16 @@ make_cytokine_row <- function(cyt_key, within_p_list, lrt_p) {
 # Build the three rows; pass the per-group p-value list for each cytokine
 row_ccl20 <- make_cytokine_row("CCL20",
                                 within_p_list = within_p_table[["CCL20"]],
-                                lrt_p         = lrt_p_ccl20)
+                                lrt_p         = lrt_p_ccl20,
+                                panel_letter  = "A)")
 row_cxcl2 <- make_cytokine_row("CXCL2",
                                 within_p_list = within_p_table[["CXCL2"]],
-                                lrt_p         = NULL)
+                                lrt_p         = NULL,
+                                panel_letter  = "B)")
 row_il8   <- make_cytokine_row("IL-8",
                                 within_p_list = within_p_table[["IL-8"]],
-                                lrt_p         = NULL)
+                                lrt_p         = NULL,
+                                panel_letter  = "C)")
 
 # Stack onto a single page; row 1 gets a small height bonus for the LRT bracket
 combined <- cowplot::plot_grid(
