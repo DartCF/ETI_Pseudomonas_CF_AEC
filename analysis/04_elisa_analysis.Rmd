@@ -1628,9 +1628,9 @@ make_group_panel <- function(cyt_key, group_label, y_lim,
   y_brack_lab  <- 10^(y_data_max + LOG_HEADROOM_MS * 0.90)
 
   # Control label distinguishes the two unexposed conditions: CF groups
-  # received 0.5% v/v DMSO vehicle; WT received plain basolateral medium
+  # received 0.5% v/v DMSO vehicle; WT received plain basolateral media
   # (no DMSO). Relabel at plot time only; metadata coding (PC) is unchanged.
-  control_label <- if (group_label == "WT") "Medium" else "Vehicle"
+  control_label <- if (group_label == "WT") "Media" else "Vehicle"
 
   p <- ggplot(sub, aes(x = Pathogen, y = conc_mean_pg, group = donor)) +
     geom_line(linewidth = 0.9, alpha = 0.75, color = "grey30") +
