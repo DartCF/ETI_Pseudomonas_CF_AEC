@@ -1008,7 +1008,8 @@ p_dmso <- ggplot(response_df, aes(x = WT, y = CF_DMSO)) +
   geom_point(size = 3, color = "#B2182B") +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
   geom_smooth(method = "lm", se = FALSE, color = "#B2182B", linewidth = 0.8) +
-  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15) +
+  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15,
+                  fontface = "italic") +
   labs(x = "WT response (log2 Pa/PC)",
        y = "CF DMSO response (log2 Pa/PC)",
        title = paste0("A) CF (DMSO) vs WT\nr = ", round(cor_dmso$estimate, 2))) +
@@ -1020,7 +1021,8 @@ p_eti <- ggplot(response_df, aes(x = WT, y = CF_ETI)) +
   geom_point(size = 3, color = "#D6604D") +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
   geom_smooth(method = "lm", se = FALSE, color = "#D6604D", linewidth = 0.8) +
-  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15) +
+  geom_text_repel(aes(label = Gene), size = 4.5, max.overlaps = 15,
+                  fontface = "italic") +
   labs(x = "WT response (log2 Pa/PC)",
        y = "CF ETI response (log2 Pa/PC)",
        title = paste0("B) CF (ETI) vs WT\nr = ", round(cor_eti$estimate, 2))) +
@@ -1041,7 +1043,8 @@ p_rescue <- ggplot(response_sorted, aes(x = Gene, y = rescue_score,
   labs(x = NULL,
        y = "Rescue score (positive = ETI moved toward WT)",
        title = paste0("C) Gene-level rescue\n", n_positive, "/", n_total, " toward WT")) +
-  theme_bw(base_size = 14)
+  theme_bw(base_size = 14) +
+  theme(axis.text.y = element_text(face = "italic"))
 
 # Combine and save
 p_combined <- (p_dmso | p_eti) / p_rescue + plot_layout(heights = c(1, 1))

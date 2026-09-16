@@ -58,6 +58,7 @@ library(lmerTest)
 library(ggplot2)
 library(patchwork)
 library(cowplot)
+library(ggtext)
 ```
 
 ```{r paths}
@@ -1582,9 +1583,9 @@ fmt_p <- function(p) {
 
 # ---- Cytokine display names -------------------------------------------------
 CYT_MS <- list(
-  CCL20  = list(title = "MIP-3\u03b1 (CCL20)"),
-  CXCL2  = list(title = "GRO\u03b2 (CXCL2)"),
-  `IL-8` = list(title = "IL-8 (CXCL8)")
+  CCL20  = list(title = "MIP-3\u03b1 (*CCL20*)"),
+  CXCL2  = list(title = "GRO\u03b2 (*CXCL2*)"),
+  `IL-8` = list(title = "IL-8 (*CXCL8*)")
 )
 
 # ---- Bracket display rule ---------------------------------------------------
@@ -1729,8 +1730,12 @@ make_cytokine_row <- function(cyt_key, within_p_list, lrt_p, panel_letter = NULL
                           nrow = 1, rel_widths = c(1.0, 1.3, 1.3),
                           align = "h", axis = "tb")
 
-  title_grob <- ggdraw() +
-    draw_label(title, fontface = "bold", size = 13, x = 0.5, hjust = 0.5)
+  title_plot <- ggplot() +
+    theme_void() +
+    labs(title = title) +
+    theme(plot.title = ggtext::element_markdown(
+      hjust = 0.5, face = "bold", size = 13))
+  title_grob <- ggdraw(title_plot)
   if (!is.null(panel_letter)) {
     title_grob <- title_grob +
       draw_label(panel_letter, fontface = "bold", size = 14,
